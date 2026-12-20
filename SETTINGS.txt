@@ -1,0 +1,60 @@
+SMSSender Pro by Tetra Technology - Settings and Data
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+=========================================================
+
+WHERE YOUR DATA LIVES
+---------------------
+smssender_data.json - created next to smssender-pro.py on first run.
+smssender_data.json.bak - backup of the last good save.
+smssender-backup-YYYY-MM-DD_HHMMSS_ffffff.json - created by Backup data,
+  in backups/ (newest 7 kept).
+
+WHAT IS IN smssender_data.json
+----------------------------------
+settings, accounts, lists, templates, campaigns, blacklist, log,
+counts. Schema v1.
+Gateway credentials ARE stored: API keys in plain text fields of
+the account record, API secrets / SMPP passwords protected --
+Windows DPAPI encryption on Windows, base64 obfuscation elsewhere.
+Obfuscation is NOT encryption, and the app says so in the UI and
+README. Keep the data file private either way.
+
+SETTINGS
+--------
+default_country_code  Country code added to numbers typed without
+                      one (default 1, for +1). Must be 1-9999.
+global_daily_cap      Cap on segments sent per day across all
+                      accounts (default 1000). 0 = no global cap.
+per_minute_limit      Max sends started per minute (default 30,
+                      range 1-600). The queue pauses at the limit
+                      with a named rate_limit reason.
+http_timeout          Per-send HTTP timeout, seconds (default 15,
+                      range 1-120).
+sender_id             Default sender ID shown on messages
+                      (default SMSSender, max 11 characters).
+theme                 Light or Dark.
+dry_run_default       Dry-run is the default first step for a new
+                      campaign (default on).
+
+OUT-OF-RANGE NUMBERS ARE CLAMPED, AND THE APP SAYS SO
+----------------------------------------------------
+A number outside its range is clamped into range when it is
+saved or loaded -- for example http_timeout 9999 becomes 120
+(range 1-120). The app reports the change instead of doing it
+silently: loading a file with a clamped value adds it to the
+load warning, and saving in Settings writes the clamped value
+back into the entry, so the box shows what was actually saved.
+A value that cannot be read as a number is refused with an
+error instead. Ranges: global_daily_cap 0-100000,
+per_minute_limit 1-600, http_timeout 1-120.
+
+BACKUP / RESTORE
+----------------
+Dashboard or Settings > Backup data: saves a timestamped copy.
+Restore data: not in the UI in v1.0 -- restore by closing the
+app, copying a backup over smssender_data.json, and reopening.
+A backup from a newer app version is refused on load.
+
+RESET / START FRESH
+-------------------
+Close the app, delete smssender_data.json (and .bak), run the app again.

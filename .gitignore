@@ -1,0 +1,12 @@
+# Local data (never commit a user's lists, credentials or results)
+smssender_data.json
+smssender_data.json.bak
+*.safety-*
+backups/
+# Release artefacts (built by tools/package_release.py)
+SMSSender-Pro-*.zip
+SHA256SUMS.txt
+# Python caches
+__pycache__/
+*.pyc
+.ruff_cache/

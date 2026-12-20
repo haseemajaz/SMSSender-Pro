@@ -1,0 +1,100 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+    # A tag push must run CI too — the release workflow builds the
+    # draft from the tag, and a regression introduced between the
+    # main push and the tag would otherwise ship uncaught.
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  compile:
+    name: "Compile + unit tests (${{ matrix.os }}, Python ${{ matrix.python-version }})"
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # Python 3.9 is not offered for Ubuntu 26.04 (ubuntu-latest),
+          # so the 3.9 Linux leg pins the older Ubuntu image.
+          - os: ubuntu-24.04
+            python-version: "3.9"
+          - os: ubuntu-latest
+            python-version: "3.12"
+          - os: ubuntu-latest
+            python-version: "3.13"
+          - os: ubuntu-latest
+            python-version: "3.14"
+          - os: windows-latest
+            python-version: "3.9"
+          - os: windows-latest
+            python-version: "3.12"
+          - os: windows-latest
+            python-version: "3.13"
+          - os: windows-latest
+            python-version: "3.14"
+          # README documents macOS/Linux runs, so macOS gets a leg.
+          - os: macos-latest
+            python-version: "3.12"
+    steps:
+      # SHA-pinned actions (mirrors MailForge Pro / EmailVerifier Pro):
+      # checkout v7, setup-python v7.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0
+        with:
+          python-version: ${{ matrix.python-version }}
+      - name: "Compile the app (syntax check, no GUI, no sending)"
+        run: python -m py_compile smssender-pro.py
+      - name: "Run unit tests (headless, no network, no GUI)"
+        run: python -m unittest discover -s tests -v
+      - name: "Ruff (bug-catching subsets, Ubuntu 3.12 leg only)"
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          python -m pip install "ruff==0.17.7"
+          python -m ruff check smssender-pro.py tests/ tools/
+      - name: "GUI smoke (xvfb, Ubuntu 3.12 leg only)"
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq xvfb python3-tk
+          xvfb-run -a python3 tests/gui_smoke.py
+      - name: "GUI smoke (Windows desktop session, 3.12 leg only)"
+        if: matrix.os == 'windows-latest' && matrix.python-version == '3.12'
+        run: python tests/gui_smoke.py
+      - name: "Packaging script builds a deterministic zip (Ubuntu 3.12 leg only)"
+        if: matrix.os == 'ubuntu-latest' && matrix.python-version == '3.12'
+        shell: bash
+        run: |
+          python tools/package_release.py --out-dir /tmp/pkg-check
+          cp /tmp/pkg-check/SMSSender-Pro-*.zip /tmp/pkg-first.zip
+          python tools/package_release.py --out-dir /tmp/pkg-check
+          test "$(sha256sum /tmp/pkg-check/SMSSender-Pro-*.zip | cut -d' ' -f1)" = "$(sha256sum /tmp/pkg-first.zip | cut -d' ' -f1)" || { echo "packaging is not reproducible"; exit 1; }
+          python tools/package_release.py --check /tmp/pkg-check/SMSSender-Pro-*.zip
+      - name: "Check release files are present"
+        shell: bash
+        run: |
+          for f in README.md LICENSE NOTICE RUN.bat START-HERE.txt README-FIRST-RUN.txt SETTINGS.txt SEND-LIMITS.txt sample-contacts.csv sample-template.txt smssender_data.example.json SECURITY.md CONTRIBUTING.md WINDOWS-ACCEPTANCE.md; do
+            test -f "$f" || { echo "missing $f"; exit 1; }
+          done
+          # Changelog for the current APP_VERSION must exist; the
+          # filename is derived, never hardcoded per release.
+          ver=$(grep -o 'APP_VERSION = "[^"]*"' smssender-pro.py | head -1 | cut -d'"' -f2)
+          mm=$(echo "$ver" | cut -d. -f1,2)
+          test -f "CHANGELOG-v${mm}.txt" || { echo "missing CHANGELOG-v${mm}.txt for version $ver"; exit 1; }
+      - name: "Check no local data file is tracked"
+        shell: bash
+        run: |
+          if git ls-files | grep -E '^(smssender_data\.json|smssender-backup-)'; then
+            echo "local data file must never be committed"
+            exit 1
+          fi

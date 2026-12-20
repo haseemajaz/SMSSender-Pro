@@ -1,0 +1,26 @@
+SMSSender Pro by Tetra Technology - Official Send Limits
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+=========================================================
+The app enforces these caps per account, per calendar day (counts reset at midnight),
+plus a global daily cap and a per-minute rate limit from Settings.
+When an account hits its cap it is skipped, the sender rotates to the
+next account, and the campaign stops honestly when the whole pool is capped.
+If your provider approves a higher quota, override the cap per-account.
+
+Provider / plan             Daily cap (default)   Notes
+--------------------------  --------------------  --------------------
+Twilio (pay-as-you-go)      10,000 / day          per-account; trial accounts
+                                                  are limited until verified
+Vonage / Nexmo              10,000 / day          per-account; throughput
+                                                  depends on your plan
+MessageBird / Bird          per-plan              enter your plan cap
+Plivo                       per-plan              enter your plan cap
+Sinch                       per-plan              enter your plan cap
+Infobip                     per-plan              enter your plan cap
+Generic HTTP provider       no fixed cap          enter your provider cap
+SMPP provider               n/a in v1.0           SMPP transport is not
+                                                  implemented in v1.0
+
+Per-message limits: a single SMS is 160 GSM-7 characters (70 UCS-2).
+Longer messages are sent as concatenated segments (153 GSM-7 / 67
+UCS-2 per segment) and each segment counts against the caps.

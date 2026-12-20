@@ -1,0 +1,80 @@
+SMSSender Pro v1.0.0 — 20 December 2026
+============================================
+
+The first release, by Tetra Technology. Single-file Python 3.9+
+Tkinter desktop app, standard library only, companion to
+MailForge Pro and EmailVerifier Pro. Sends SMS ONLY through the
+user's own gateway accounts, with provider caps enforced,
+rotation across accounts, and honest delivery reporting.
+
+What v1.0.0 does
+- HTTP gateway accounts: Twilio-style, Vonage/Nexmo-style, and
+  generic HTTP (JSON and form) providers, with endpoint, auth
+  placement and payload shape per account. No SMS is ever sent
+  without the user's own configured gateway credentials.
+- SMPP-style provider config can be stored and validated, but
+  the SMPP wire transport is NOT implemented in v1.0: an SMPP
+  account refuses to send with a clear message. An SMPP send
+  is never faked.
+- E.164 phone validation and normalisation, optional default
+  country code, invalid numbers refused with a named reason
+  before any send attempt.
+- GSM-7 vs UCS-2 detection and segment counting (160 / 70
+  single, 153 / 67 concatenated), shown before sending.
+- Caps enforced BEFORE sending: per-account daily and monthly
+  caps, global daily cap, per-minute rate limit. The queue
+  stops honestly at a cap with a named reason.
+- Rotation across accounts (round-robin with failover to the
+  next account on a failed/uncertain attempt), per-account
+  enable/disable.
+- Contacts: CSV import (comma, semicolon, tab), dedupe by
+  normalised number, validation report.
+- Templates: {first_name} / {last_name} / custom fields,
+  preview with a sample contact, missing fields shown as
+  [missing], never silently blank.
+- Campaigns: compose from list + template, dry-run/preview
+  (recipient count, segments), queue with pause/resume/cancel,
+  per-recipient status.
+- Blacklist/suppression: numbers list, import/export, STOP
+  opt-out handling (an incoming STOP marker suppresses that
+  number).
+- Reports: per-campaign, per-account, per-day; formula-safe
+  CSV export of the send log.
+- Delivery status is honest: HTTP 2xx with a provider message
+  id is "accepted by the gateway" (delivery uncertain unless a
+  provider receipt says otherwise -- the app never invents
+  "delivered"); non-2xx is "failed" with the provider's
+  message; timeout/network error is "uncertain", never
+  silently retried as a new send.
+- Storage: JSON data file smssender_data.json, schema v1.
+  Secrets: Windows DPAPI via ctypes on Windows; elsewhere
+  stored obfuscated and the app says so plainly (obfuscation,
+  not encryption, outside Windows DPAPI).
+- GUI: 8 tabs (Dashboard, Accounts, Contacts, Templates,
+  Campaigns, Blacklist, Reports, Settings), light/dark themes,
+  tables fit 900x600 with scrollbars only when the content
+  needs them, one tooltip per tree, status bar shows caps
+  and last action honestly.
+- CLI: --version, --help; no send from the CLI in v1.0.
+
+Tests and packaging
+- 182 unit tests (stdlib unittest, no network, all sends via
+  fakes), covering phone validation, encoding/segments, caps,
+  rotation/failover, template rendering, blacklist, campaign
+  queue, provider payload building, honest status mapping,
+  DPAPI fallback, data load/save, and reports. GUI smoke test
+  (8 tabs cycled, theme toggled, sort stable, trees populated,
+  tables fit at 900x600, settings clamped), ruff bug-catching
+  subsets, CI on 9 legs (Ubuntu 3.9/3.12/3.13/3.14, Windows
+  3.9/3.12/3.13/3.14, macOS 3.12), draft release on tag push
+  via one deterministic packaging script.
+
+Honest limits
+- "Accepted by the gateway" is not "delivered". Delivery
+  depends on the carrier and the handset; unless your provider
+  reports a delivery receipt, the app reports accepted, not
+  delivered.
+- SMPP transport is not implemented in v1.0.
+- Not yet verified on a real Windows PC: a live gateway send,
+  or the GUI on Windows. See WINDOWS-ACCEPTANCE.md. No
+  screenshot is shipped yet.

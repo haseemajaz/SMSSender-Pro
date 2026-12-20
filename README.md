@@ -1,0 +1,56 @@
+# SMSSender Pro
+
+**A desktop SMS sender that sends only through your own gateway accounts — with provider caps enforced, rotation, and honest delivery reporting.**
+
+SMSSender Pro v1.0.0 by **Tetra Technology** is a single-file Python desktop app (Tkinter, standard library only — no pip installs). Add your own SMS gateway accounts (Twilio-style, Vonage/Nexmo-style, or generic HTTP JSON/form providers), import contacts, write a template, dry-run a campaign, and send — with per-account daily/monthly caps, a global daily cap, and a per-minute rate limit checked *before* every send.
+
+> **Copyright © 2026 Tetra Technology.** Licensed under the [Apache License 2.0](LICENSE) — free to use, copy, modify, and distribute under its terms.
+
+## Highlights
+
+- **Your accounts only** — no SMS is ever sent without your own configured gateway credentials. There is no demo account and no built-in credential.
+- **Honest delivery status** — an HTTP 2xx with a provider message id means **accepted by the gateway**; delivery stays **uncertain** unless a provider status / delivery receipt says otherwise. The app never invents a "delivered" status. A non-2xx is **failed** with the provider's message; a timeout or network error is **uncertain** and is never silently retried as a new send.
+- **SMPP is config-only in v1.0** — SMPP host/port/system ID/password can be stored and validated, but the SMPP wire transport is not implemented, so an SMPP account refuses to send with a clear message. An SMPP send is never faked.
+- **Caps enforced before sending** — per-account daily and monthly caps, a global daily cap, and a per-minute rate limit. The queue stops honestly at a cap with a named reason (e.g. `daily_cap: account 'Twilio' reached its daily cap of 100`).
+- **Rotation with failover** — round-robin across enabled HTTP accounts; a failed attempt moves to the next account for the next recipient. Disabled, unconfigured, SMPP-only, and capped-out accounts are skipped.
+- **Phone numbers** — E.164 validation and normalisation, optional default country code, invalid numbers refused with a named reason before any send attempt. Trunk-zero numbers are refused, not guessed.
+- **Message encoding** — GSM-7 vs UCS-2 detection, character/segment counting (160 GSM-7 / 70 UCS-2 single, 153 / 67 concatenated), shown before sending.
+- **Contacts** — CSV import (`,` `;` and tab delimiters, phone column detected by header or by content), dedupe by normalised number, validation report.
+- **Templates** — `{first_name}` / `{last_name}` / custom fields, preview with a sample contact; a missing field is shown as `[missing]`, never silently blank.
+- **Campaigns** — compose from a list + template, dry-run/preview (recipient count, segments, estimated cost in segments), queue with pause/resume/cancel, per-recipient status.
+- **Blacklist / suppression** — numbers list, import/export, and STOP opt-out handling: an incoming STOP marker suppresses that number.
+- **Reports** — per-campaign, per-account, per-day; formula-safe CSV export of the send log.
+- **Secrets** — Windows DPAPI encryption via ctypes when on Windows; elsewhere credentials are stored obfuscated and the app says so plainly (obfuscation, not encryption, outside Windows DPAPI).
+- **Light and dark themes** — complete palettes for both, tables that fit 900×600 with scrollbars only when the content needs them (no dead scrollbar tracks), one tooltip per tree.
+- **Local data, backup/restore** — everything lives in `smssender_data.json` next to the app; Dashboard/Settings back it up (rotating backups, keep 7). Atomic saves.
+
+## Quick start (Windows)
+
+1. Unzip the release into its own folder, e.g. `Documents\SMSSender\` — don't run the app from inside the zip.
+2. Check Python: press `Win+R`, type `cmd`, run `py --version`. You need **Python 3.9+** from [python.org](https://www.python.org/downloads/) with "Add Python to PATH" ticked (not the Microsoft Store version — the python.org installer includes Tkinter).
+3. Double-click `RUN.bat`, or run:
+
+   ```bat
+   py smssender-pro.py
+   ```
+
+4. Follow the Dashboard first-run checklist: **add a gateway account in Accounts** (your own credentials), import contacts, write a template, then dry-run a campaign before sending.
+
+On macOS/Linux: `python3 smssender-pro.py` (Python 3.9+ with Tkinter).
+
+Sample files to test with: [sample-contacts.csv](sample-contacts.csv) (fictional numbers only) and [sample-template.txt](sample-template.txt). [smssender_data.example.json](smssender_data.example.json) shows the shape of the data file the app creates — example only, with fake credentials.
+
+## Responsible use
+
+Send only to numbers you own or have consent to contact, respect provider terms and local law, and honour STOP opt-outs. Sending unsolicited SMS can get your gateway account suspended and may be illegal where you operate. Tetra Technology is not responsible for a provider blocking a send, or for decisions you make from delivery reports.
+
+## Status and honest limits
+
+- **Version 1.0.0** (20 Dec 2026) — see [CHANGELOG-v1.0.txt](CHANGELOG-v1.0.txt). 182 unit tests plus ruff (bug-catching subsets) and GUI smoke tests run in CI on 9 legs: Ubuntu 3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14, macOS 3.12. Data schema v1. Single file, stdlib only. Release zips are built by one deterministic script, `tools/package_release.py` (same script the tag workflow runs).
+- **"Accepted by the gateway" is not "delivered".** A 2xx with a message id means the provider took the message. Delivery depends on the carrier and the handset; unless your provider reports a delivery receipt, the app reports the status honestly as accepted, not delivered.
+- **SMPP transport is not implemented in v1.0.** SMPP accounts store and validate config only, and refuse to send. Use an HTTP gateway account to send.
+- **Not yet verified on a real Windows PC in this build: a live gateway send, or the GUI on Windows.** Run the one-page checklist in [WINDOWS-ACCEPTANCE.md](WINDOWS-ACCEPTANCE.md) — add a real gateway account, dry-run, then send one real SMS to your own number and check the status matches — before trusting campaign sends. No real screenshot is shipped yet; one will be added from a real Windows run.
+
+## Licence
+
+Apache License 2.0 — Copyright © 2026 Tetra Technology. See [LICENSE](LICENSE) and [NOTICE](NOTICE). Companion to [MailForge Pro](https://github.com/haseemajaz/MailForge-Pro) and [EmailVerifier Pro](https://github.com/haseemajaz/EmailVerifier-Pro) by the same author; the three apps share data-file, theme, packaging and CI conventions but no code or data.

@@ -1,0 +1,46 @@
+SMSSender Pro v1.0.0 by Tetra Technology
+=========================================
+Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
+
+A desktop SMS sender. It sends ONLY through your own gateway
+accounts, with provider caps enforced, rotation across accounts,
+and honest delivery reporting (accepted by the gateway is not
+the same as delivered).
+
+WHAT IS INSIDE
+--------------
+smssender-pro.py    The app itself (v1.0.0)
+                    Python 3.9+, standard library only, no pip installs.
+RUN.bat             Windows launcher - double-click this to start.
+README-FIRST-RUN.txt
+                    First-run guide: Python, gateway account, first sends.
+CHANGELOG-v1.0.txt  What is in v1.0.0, and its honest limits.
+README.md           Full documentation.
+SETTINGS.txt        Where your data lives, backup/restore.
+SEND-LIMITS.txt     Provider caps the app enforces.
+sample-contacts.csv Small sample list to test importing (fictional only).
+sample-template.txt Sample message template.
+smssender_data.example.json
+                    Example of the settings/data file the app creates.
+                    EXAMPLE ONLY - fake credentials - the app creates
+                    the real smssender_data.json on first run.
+
+QUICK START (Windows)
+---------------------
+1. Unzip this folder, e.g. Documents\SMSSender\
+2. Check Python: press Win+R, type cmd, run: py --version
+   Need Python 3.9+. If missing, install from python.org and tick
+   "Add Python to PATH" (not the Microsoft Store version).
+3. Double-click RUN.bat, or run: py smssender-pro.py
+4. Dashboard shows the first-run checklist. Add a gateway
+   account in Accounts (your own credentials), import contacts,
+   write a template, then dry-run a campaign before sending.
+
+YOUR DATA
+---------
+The app creates smssender_data.json next to smssender-pro.py.
+It holds your accounts (credentials protected: Windows DPAPI
+on Windows, obfuscated elsewhere - see README), lists,
+templates, campaigns, blacklist and send log. Automatic
+rotating backups go to backups/. Use Dashboard > Backup data
+to back it up.
