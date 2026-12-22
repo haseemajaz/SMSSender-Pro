@@ -352,10 +352,38 @@ class ResponseMappingTests(unittest.TestCase):
             "twilio", 401, '{"code": 20003, "message": "Authenticate"}')
         self.assertEqual(status, "failed")
 
-    def test_429_is_failed_not_uncertain(self):
-        # 4xx is a refusal, not a maybe-sent: it is failed.
-        status, _m, _r = ss.parse_provider_response("vonage", 429, "{}")
+    def test_429_is_uncertain_retryable(self):
+        # v1.1 L1: a 429 is a transient, retryable refusal --
+        # uncertain, not failed, with Retry-After honoured.
+        status, _m, reason = ss.parse_provider_response(
+            "vonage", 429, '{"message": "slow"}', retry_after="120")
+        self.assertEqual(status, "uncertain")
+        self.assertIn("Retry-After: 120", reason)
+
+    def test_408_is_uncertain_retryable(self):
+        status, _m, _r = ss.parse_provider_response("twilio", 408, "")
+        self.assertEqual(status, "uncertain")
+
+    def test_500_keeps_provider_detail(self):
+        status, _m, reason = ss.parse_provider_response(
+            "generic_json", 500, '{"message": "boom"}')
+        self.assertEqual(status, "uncertain")
+        self.assertIn("boom", reason)
+
+    def test_nested_error_dict_is_flattened(self):
+        status, _m, reason = ss.parse_provider_response(
+            "generic_json", 400, '{"error": {"message": "x"}}')
         self.assertEqual(status, "failed")
+        self.assertIn("x", reason)
+        self.assertNotIn("{'message'", reason)
+
+    def test_generic_bare_id_is_not_a_message_id(self):
+        # v1.1 I8: {"id": "order-123"} from a generic provider
+        # is an order id, not a message id.
+        status, mid, _r = ss.parse_provider_response(
+            "generic_json", 200, '{"id": "order-123"}')
+        self.assertEqual(status, "uncertain")
+        self.assertIsNone(mid)
 
     def test_500_is_uncertain(self):
         status, _m, reason = ss.parse_provider_response(
@@ -858,8 +886,12 @@ class CampaignTests(unittest.TestCase):
 
     def test_dry_run_empty(self):
         estimate = ss.dry_run_estimate([], "Hi", [])
-        self.assertEqual(estimate, {"recipients": 0, "suppressed": 0,
-                                    "total_segments": 0, "previews": []})
+        self.assertEqual(estimate["recipients"], 0)
+        self.assertEqual(estimate["suppressed"], 0)
+        self.assertEqual(estimate["total_segments"], 0)
+        self.assertEqual(estimate["previews"], [])
+        self.assertEqual(estimate["sendable_within_caps"], 0)
+        self.assertFalse(estimate["cap_limited"])
 
     def test_dry_run_long_message_segments(self):
         contacts = [{"phone": "+15551234567", "first_name": "Sara"}]
@@ -1123,7 +1155,8 @@ class StoreTests(unittest.TestCase):
         data = ss.default_data()
         self.assertEqual(set(data), {"schema_version", "settings", "accounts",
                                     "lists", "templates", "campaigns",
-                                    "blacklist", "log", "counts"})
+                                    "blacklist", "log", "counts",
+                                    "recent_sends", "rotator_index"})
 
 
 class SecretTests(unittest.TestCase):
@@ -1223,7 +1256,7 @@ class ReportTests(unittest.TestCase):
 
 class MiscTests(unittest.TestCase):
     def test_app_version(self):
-        self.assertEqual(ss.APP_VERSION, "1.0.0")
+        self.assertEqual(ss.APP_VERSION, "1.1.0")
         self.assertEqual(ss.SCHEMA_VERSION, 1)
 
     def test_copyright(self):
@@ -1236,7 +1269,7 @@ class MiscTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             code = ss.main(["--version"])
         self.assertEqual(code, 0)
-        self.assertIn("1.0.0", output.getvalue())
+        self.assertIn("1.1.0", output.getvalue())
 
     def test_cli_help(self):
         import contextlib
@@ -1262,6 +1295,263 @@ class MiscTests(unittest.TestCase):
         for theme in ss.THEMES.values():
             for key in ("bg", "surface", "text", "accent"):
                 self.assertIn(key, theme)
+
+
+class V11GatewayTests(unittest.TestCase):
+    def test_sender_id_too_long_refused(self):
+        account = _account(sender_id="+15550000000-LONG-SENDER")
+        problems = ss.validate_account(account)
+        self.assertTrue(any("Sender ID" in p for p in problems))
+
+    def test_sender_id_11_chars_ok(self):
+        self.assertEqual(ss.validate_account(_account(sender_id="SMSSender")), [])
+
+    def test_sender_id_e164_ok(self):
+        self.assertEqual(
+            ss.validate_account(_account(sender_id="+15551234567")), [])
+
+    def test_twilio_full_messages_url_not_doubled(self):
+        account = _account(endpoint="https://api.example.com/Messages.json")
+        url, _h, _p = ss.build_payload(account, "+15551234567", "Hi")
+        self.assertEqual(url, "https://api.example.com/Messages.json")
+        self.assertNotIn("Messages.json/Messages.json", url)
+
+    def test_generic_no_auth_account_is_valid(self):
+        account = ss.new_account(name="NoAuth", provider_type="generic_json")
+        account.update({"endpoint": "https://gw.example.com/sms"})
+        self.assertEqual(ss.validate_account(account), [])
+
+    def test_generic_form_no_auth_account_is_valid(self):
+        account = ss.new_account(name="NoAuth", provider_type="generic_form")
+        account.update({"endpoint": "https://gw.example.com/sms"})
+        self.assertEqual(ss.validate_account(account), [])
+
+
+class V11CapsTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = dict(ss.DEFAULT_SETTINGS)
+        self.day = __import__("datetime").date(2026, 12, 20)
+
+    def test_check_caps_non_numeric_daily_is_named_refusal(self):
+        account = _account(daily_cap="not-a-number")
+        ok, reason = ss.check_caps(account, [], self.settings, day=self.day)
+        self.assertFalse(ok)
+        self.assertIn("not a number", reason)
+
+    def test_dry_run_is_cap_aware(self):
+        account = _account(daily_cap=1)
+        contacts = [{"phone": "+15551234567"}, {"phone": "+447700900123"},
+                    {"phone": "+15550001111"}]
+        estimate = ss.dry_run_estimate(contacts, "Hi", [],
+                                       accounts=[account], counts=[],
+                                       settings=self.settings, day=self.day)
+        self.assertEqual(estimate["total_segments"], 3)
+        self.assertEqual(estimate["sendable_within_caps"], 1)
+        self.assertTrue(estimate["cap_limited"])
+
+    def test_dry_run_without_accounts_is_not_cap_limited(self):
+        estimate = ss.dry_run_estimate([{"phone": "+15551234567"}], "Hi", [])
+        self.assertFalse(estimate["cap_limited"])
+        self.assertEqual(estimate["sendable_within_caps"], 1)
+
+    def test_rotator_start_index_is_honoured(self):
+        a = _account(name="A")
+        b = _account(name="B")
+        rotator = ss.Rotator([a, b], start_index=1)
+        account, _reason = rotator.next_account([], self.settings, day=self.day)
+        self.assertEqual(account["name"], "B")
+
+
+class V11RunnerTests(unittest.TestCase):
+    def _run_campaign(self, contacts, sender, accounts=None, counts=None,
+                      blacklist=None, template_text="Hi", recent=None):
+        campaign = ss.new_campaign("T", "l", "t")
+        runner = ss.CampaignRunner(
+            campaign, contacts, template_text,
+            accounts if accounts is not None else [_account()],
+            counts if counts is not None else [],
+            dict(ss.DEFAULT_SETTINGS), blacklist if blacklist is not None else [], sender,
+            recent_timestamps=recent)
+        runner._run()
+        return campaign, runner
+
+    def test_mid_campaign_stop_is_honoured(self):
+        # v1.1 M2: a STOP added after the first send must skip
+        # the second recipient, not send to it.
+        blacklist = []
+        state = {"sent": 0}
+
+        def sender(account, to, body, sid):
+            state["sent"] += 1
+            if state["sent"] == 1:
+                ss.add_suppression(blacklist, "+15551234568", "STOP opt-out")
+            return {"status": "accepted", "provider_message_id": "SM1",
+                    "reason": "ok", "account_id": account["id"],
+                    "to": to, "segments": 1}
+
+        campaign, runner = self._run_campaign(
+            [{"phone": "+15551234567"}, {"phone": "+15551234568"}],
+            sender, blacklist=blacklist)
+        self.assertEqual(state["sent"], 1)
+        self.assertEqual([r["status"] for r in runner.results],
+                         ["accepted", "skipped"])
+        self.assertIn("mid-campaign", runner.results[1]["reason"])
+
+    def test_cap_stop_accounts_every_remaining_recipient(self):
+        # v1.1 M3: a cap stop must leave a result for every
+        # recipient, not one skipped row and silence.
+        def sender(account, to, body, sid):
+            return {"status": "accepted", "provider_message_id": "SM1",
+                    "reason": "ok", "account_id": account["id"],
+                    "to": to, "segments": 1}
+
+        campaign, runner = self._run_campaign(
+            [{"phone": "+15551234567"}, {"phone": "+447700900123"},
+             {"phone": "+15550001111"}],
+            sender, accounts=[_account(daily_cap=1)], counts=[])
+        self.assertEqual([r["status"] for r in runner.results],
+                         ["accepted", "skipped", "skipped"])
+        self.assertEqual(len(runner.results), 3)
+        self.assertIn("daily_cap", runner.results[2]["reason"])
+
+    def test_empty_template_sends_nothing(self):
+        # v1.1 L14.
+        def sender(account, to, body, sid):
+            raise AssertionError("empty template must never be sent")
+
+        campaign, runner = self._run_campaign(
+            [{"phone": "+15551234567"}, {"phone": "+447700900123"}],
+            sender, template_text="   ")
+        self.assertEqual([r["status"] for r in runner.results],
+                         ["skipped", "skipped"])
+        self.assertIn("Empty message", runner.results[0]["reason"])
+
+    def test_empty_field_renders_missing_and_still_sends(self):
+        # A contact with an empty first_name renders as
+        # "[missing]" (never silently blank), so the message is
+        # not empty and the send goes ahead.
+        def sender(account, to, body, sid):
+            if to == "+15551234567":
+                self.assertIn("[missing]", body)
+            return {"status": "accepted", "provider_message_id": "SM1",
+                    "reason": "ok", "account_id": account["id"],
+                    "to": to, "segments": 1}
+
+        campaign, runner = self._run_campaign(
+            [{"phone": "+15551234567", "first_name": ""},
+             {"phone": "+447700900123", "first_name": "Bo"}],
+            sender, template_text="{first_name}")
+        self.assertEqual([r["status"] for r in runner.results],
+                         ["accepted", "accepted"])
+
+    def test_per_minute_window_is_shared_across_runners(self):
+        # v1.1 L6: a shared recent_timestamps list keeps the
+        # per-minute window across campaign runs.
+        shared = []
+        settings = dict(ss.DEFAULT_SETTINGS)
+        settings["per_minute_limit"] = 1
+        day = __import__("datetime").date(2026, 12, 20)
+
+        def sender(account, to, body, sid):
+            return {"status": "accepted", "provider_message_id": "SM1",
+                    "reason": "ok", "account_id": account["id"],
+                    "to": to, "segments": 1}
+
+        campaign, runner = self._run_campaign(
+            [{"phone": "+15551234567"}], sender,
+            accounts=[_account()], counts=[], recent=shared)
+        self.assertEqual(len(shared), 1)
+        ok, reason = ss.check_caps(_account(), [], settings,
+                                   recent_timestamps=shared, day=day)
+        self.assertFalse(ok)
+        self.assertIn("rate_limit", reason)
+
+
+class V11StoreTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.path = os.path.join(self.tmp, "smssender_data.json")
+
+    def _write(self, text):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            fh.write(text)
+
+    def test_corrupt_json_is_named_refusal(self):
+        self._write("{not json")
+        with self.assertRaises(ValueError) as ctx:
+            ss.Store(self.path)
+        self.assertIn("corrupt", str(ctx.exception).lower())
+        self.assertIn("backup", str(ctx.exception).lower())
+
+    def test_truncated_json_is_named_refusal(self):
+        self._write('{"schema_version": 1, "settings": {"theme": "Dar')
+        with self.assertRaises(ValueError):
+            ss.Store(self.path)
+
+    def test_contact_that_is_not_an_object_is_refused(self):
+        self._write(json.dumps({"schema_version": 1,
+                                "lists": [{"id": "l1", "name": "X",
+                                           "contacts": ["not-a-dict"]}]}))
+        with self.assertRaises(ValueError) as ctx:
+            ss.Store(self.path)
+        self.assertIn("contact", str(ctx.exception).lower())
+
+    def test_negative_schema_version_refused(self):
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload({"schema_version": -1})
+
+    def test_unknown_top_level_field_warned_not_silent(self):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"schema_version": 1, "mystery_field": 1}, fh)
+        store = ss.Store(self.path)
+        self.assertIn("mystery_field", store.load_warning)
+
+    def test_load_error_path_starts_fresh_and_restores(self):
+        # v1.1 M1 recovery: a corrupt file loads empty with a
+        # named error, and restore_from_backup brings back the
+        # good .bak copy.
+        store = ss.Store(self.path)
+        store.data["accounts"].append(_account(name="Saved"))
+        store.save()
+        # A second save creates the .bak copy the restore needs.
+        store.data["settings"]["theme"] = "Dark"
+        store.save()
+        self._write("{not json")
+        broken = ss.Store(self.path, raise_on_error=False)
+        self.assertTrue(broken.load_error)
+        self.assertEqual(broken.data["accounts"], [])
+        ok, note = broken.restore_from_backup()
+        self.assertTrue(ok, note)
+        self.assertEqual(broken.data["accounts"][0]["name"], "Saved")
+
+    def test_legacy_plain_secret_warned_on_load(self):
+        with open(self.path, "w", encoding="utf-8") as fh:
+            json.dump({"schema_version": 1,
+                       "accounts": [_account(api_key="plain-token")]}, fh)
+        store = ss.Store(self.path)
+        self.assertIn("unprotected", store.load_warning)
+
+    def test_protect_warn_reports_no_fallback_off_windows(self):
+        _value, fell_back = ss.protect_secret_warn("tok-123")
+        self.assertFalse(fell_back)
+
+    def test_unprotect_info_flags_plain_text(self):
+        _value, was_plain = ss.unprotect_secret_info("plain-token")
+        self.assertTrue(was_plain)
+        _value, was_plain = ss.unprotect_secret_info(
+            ss.protect_secret("tok-123"))
+        self.assertFalse(was_plain)
+
+
+class V11ReportTests(unittest.TestCase):
+    def test_report_rows_counts_queued(self):
+        log = [ss._log_row("+15551234567", "queued", "waiting",
+                           account_id="a1", campaign="C", segments=1)]
+        report = ss.report_rows(log)
+        self.assertEqual(report["by_campaign"]["C"]["queued"], 1)
+        self.assertEqual(report["by_account"]["a1"]["queued"], 1)
+        day = list(report["by_day"])[0]
+        self.assertEqual(report["by_day"][day]["queued"], 1)
 
 
 if __name__ == "__main__":

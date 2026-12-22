@@ -33,8 +33,8 @@ Honesty rules, built into the code, not just the docs:
 - A non-2xx response is "failed" with the provider's message.
 - A timeout or network error is "uncertain" -- it is never
   silently retried as a new send.
-- SMPP-style provider config can be stored and validated, but
-  v1.0 does NOT implement the SMPP wire transport. An SMPP
+ - SMPP-style provider config can be stored and validated, but
+  the SMPP wire transport is NOT implemented. An SMPP
   account refuses to send with a clear message. An SMPP send
   is never faked.
 - Caps are checked BEFORE sending. When a cap is hit the
@@ -80,7 +80,7 @@ APP_NAME = "SMSSender Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "smssender_data.json")
@@ -218,6 +218,9 @@ def validate_data_payload(raw):
     if "schema_version" in raw and not isinstance(raw["schema_version"], int):
         raise ValueError("'schema_version' must be a whole number")
     if isinstance(raw.get("schema_version"), int) \
+            and raw["schema_version"] < 0:
+        raise ValueError("'schema_version' cannot be negative")
+    if isinstance(raw.get("schema_version"), int) \
             and raw["schema_version"] > SCHEMA_VERSION:
         raise ValueError(
             f"'schema_version' {raw['schema_version']} is newer than "
@@ -225,9 +228,35 @@ def validate_data_payload(raw):
     if "settings" in raw and not isinstance(raw["settings"], dict):
         raise ValueError("'settings' must be an object")
     for key in ("accounts", "lists", "templates", "campaigns",
-                "blacklist", "log", "counts"):
+                "blacklist", "log", "counts", "recent_sends"):
         if key in raw and not isinstance(raw[key], list):
             raise ValueError(f"'{key}' must be a list")
+    # Item shapes: a list whose item is not an object (e.g. a
+    # bare string where a contact dict belongs) used to crash
+    # the load loop with a raw AttributeError (v1.1 M1). Refuse
+    # it here with a named reason instead.
+    for key in ("accounts", "lists", "templates", "campaigns",
+                "blacklist", "log", "counts"):
+        for item in raw.get(key, []) or []:
+            if not isinstance(item, dict):
+                raise ValueError(
+                    f"'{key}' contains an item that is not an object: "
+                    f"{item!r}")
+    for lst in raw.get("lists", []) or []:
+        if not isinstance(lst.get("contacts", []), list):
+            raise ValueError(f"list '{lst.get('name', '')}' contacts "
+                             "must be a list")
+        for contact in lst.get("contacts", []):
+            if not isinstance(contact, dict):
+                raise ValueError(
+                    f"list '{lst.get('name', '')}' contains a contact "
+                    f"that is not an object: {contact!r}")
+    if "recent_sends" in raw:
+        for stamp in raw["recent_sends"]:
+            if not isinstance(stamp, (int, float)) or isinstance(stamp, bool):
+                raise ValueError("'recent_sends' must contain only numbers")
+    if "rotator_index" in raw and not isinstance(raw["rotator_index"], int):
+        raise ValueError("'rotator_index' must be a whole number")
     return True
 
 
@@ -242,6 +271,13 @@ def default_data():
         "blacklist": [],
         "log": [],
         "counts": [],
+        # Per-minute send timestamps (Unix seconds, pruned to the
+        # last 60 s when used). Persisted, so restarting the app
+        # or starting a second campaign does NOT reset the
+        # per-minute window (v1.1 L6). "rotator_index" keeps
+        # round-robin fair across campaigns (v1.1 I3).
+        "recent_sends": [],
+        "rotator_index": 0,
     }
 
 
@@ -437,15 +473,36 @@ def _dpapi_unprotect(stored):
 
 def protect_secret(plaintext):
     """Protect a credential for storage. Empty stays empty."""
+    value, _fell_back = protect_secret_warn(plaintext)
+    return value
+
+
+def protect_secret_warn(plaintext):
+    """Like protect_secret, but also reports whether the DPAPI
+    step failed and the value fell back to obfuscation, so the
+    caller can warn the user instead of downgrading silently
+    (v1.1 L8). Returns (protected_value, fell_back_to_obfuscation)."""
     if not plaintext:
-        return ""
+        return "", False
     mode, _label = secret_storage_mode()
     if mode == "dpapi":
         try:
-            return _dpapi_protect(plaintext)
+            return _dpapi_protect(plaintext), False
         except Exception:
             pass  # fall through to obfuscation, honestly labelled
-    return "obf:" + base64.b64encode(plaintext.encode("utf-8")).decode("ascii")
+    return ("obf:" + base64.b64encode(plaintext.encode("utf-8")).decode("ascii"),
+            mode == "dpapi")
+
+
+def unprotect_secret_info(stored):
+    """Like unprotect_secret, but also reports whether the
+    stored value was legacy plain text (no prefix), so the
+    caller can warn that it was never protected (v1.1 L8).
+    Returns (plaintext, was_plain_text)."""
+    if not stored:
+        return "", False
+    was_plain = not (stored.startswith("dpapi:") or stored.startswith("obf:"))
+    return unprotect_secret(stored), was_plain
 
 
 def unprotect_secret(stored):
@@ -522,9 +579,21 @@ def validate_account(account):
         problems.append("Endpoint URL is empty.")
     elif not re.match(r"^https?://", account["endpoint"].strip()):
         problems.append("Endpoint URL must start with http:// or https://.")
-    if ptype in ("twilio", "vonage", "generic_json", "generic_form"):
+    # An API key is required only where the provider needs one.
+    # Generic JSON/form providers may be IP-whitelisted or
+    # no-auth, and the payload builder already treats the key
+    # as optional for them (v1.1 L3).
+    if ptype in ("twilio", "vonage"):
         if not account.get("api_key", "").strip():
             problems.append("API key / account SID is empty.")
+    # Sender ID: 1-11 alphanumeric characters, or a valid
+    # E.164 number (v1.1 L2). Providers reject anything longer
+    # per recipient, so refuse it here with a named reason.
+    sender = str(account.get("sender_id", "") or "").strip()
+    if sender and not (re.fullmatch(r"[A-Za-z0-9]{1,11}", sender)
+                       or re.fullmatch(r"\+[0-9]{7,15}", sender)):
+        problems.append("Sender ID must be 1-11 letters/digits, or a "
+                        "valid E.164 number (e.g. +15551234567).")
     if ptype == "twilio" and not account.get("api_secret"):
         problems.append("Twilio auth token is empty.")
     if ptype == "vonage" and not account.get("api_secret"):
@@ -563,7 +632,10 @@ def build_payload(account, to_number, body, sender_id=""):
     if not endpoint:
         raise ValueError("Account has no endpoint URL.")
     if ptype == "twilio":
-        url = endpoint.rstrip("/") + "/Messages.json"
+        # An endpoint that already ends in /Messages.json must
+        # not get it appended a second time (v1.1 L2).
+        base = endpoint.rstrip("/")
+        url = base if base.endswith("/Messages.json") else base + "/Messages.json"
         auth = base64.b64encode(
             f"{account.get('api_key', '')}:{account.get('api_secret', '')}".encode()
         ).decode("ascii")
@@ -603,13 +675,40 @@ def build_payload(account, to_number, body, sender_id=""):
     raise ValueError(f"Unknown provider type: {ptype!r}.")
 
 
-def parse_provider_response(provider_type, status_code, body_text):
+def _error_detail(parsed):
+    """Flatten a provider error body to one human string.
+
+    A nested {"error": {"message": "x"}} used to render as a
+    raw Python dict in the reason (v1.1 L1)."""
+    if not isinstance(parsed, dict):
+        return ""
+    for key in ("message", "error_text", "error-text", "text", "detail"):
+        value = parsed.get(key)
+        if isinstance(value, str) and value:
+            return value
+        if isinstance(value, dict):
+            return _error_detail(value)
+    error = parsed.get("error")
+    if isinstance(error, str) and error:
+        return error
+    if isinstance(error, dict):
+        return _error_detail(error)
+    code = parsed.get("code")
+    if code not in (None, ""):
+        return f"provider code {code}"
+    return ""
+
+
+def parse_provider_response(provider_type, status_code, body_text,
+                            retry_after=None):
     """Map an HTTP response to an honest delivery status.
 
     Returns (status, provider_message_id_or_None, reason).
     status is "accepted" (gateway took it -- delivery still
     uncertain), "failed", or "uncertain" (a 2xx we cannot
-    parse, or a 5xx / timeout-shaped response).
+    parse, a 5xx / timeout-shaped response, or a transient
+    429/408 refusal -- retryable, so uncertain, not failed).
+    `retry_after` is the provider's Retry-After value, if any.
     """
     body_text = body_text or ""
     message_id = None
@@ -618,8 +717,16 @@ def parse_provider_response(provider_type, status_code, body_text):
     except (ValueError, TypeError):
         parsed = None
     if isinstance(parsed, dict):
-        for key in ("sid", "message-id", "message_id", "id", "messageId",
-                    "messages", "uuid"):
+        # Message-id keys, provider-specific. A bare "id" is
+        # only trusted for Twilio/Vonage: a generic provider
+        # returning {"id": "order-123"} is an order id, not a
+        # message id (v1.1 I8).
+        if provider_type == "generic_json" or provider_type == "generic_form":
+            id_keys = ("sid", "message-id", "message_id", "messageId", "uuid")
+        else:
+            id_keys = ("sid", "message-id", "message_id", "id", "messageId",
+                       "messages", "uuid")
+        for key in id_keys:
             value = parsed.get(key)
             if isinstance(value, str) and value:
                 message_id = value
@@ -639,16 +746,29 @@ def parse_provider_response(provider_type, status_code, body_text):
                 "Accepted by the gateway (delivery not confirmed)."
         return "uncertain", None, \
             "Gateway answered 2xx but gave no message id -- accepted, delivery uncertain."
+    if status_code in (429, 408):
+        # Transient, retryable refusals: uncertain, not failed
+        # (v1.1 L1). Nothing was confirmed sent or refused.
+        reason = (f"Gateway asked us to slow down (HTTP {status_code}) -- "
+                  "retryable, delivery uncertain, not retried automatically")
+        if retry_after:
+            reason += f" (Retry-After: {retry_after})"
+        detail = _error_detail(parsed)
+        if detail:
+            reason += f": {detail}"
+        return "uncertain", message_id, reason
     if 400 <= status_code < 500:
-        detail = ""
-        if isinstance(parsed, dict):
-            detail = str(parsed.get("message") or parsed.get("error") or "")
+        detail = _error_detail(parsed)
         reason = f"Gateway refused the message (HTTP {status_code})"
         if detail:
             reason += f": {detail}"
         return "failed", message_id, reason
-    return "uncertain", message_id, \
-        f"Gateway answered HTTP {status_code} -- delivery uncertain, not retried automatically."
+    detail = _error_detail(parsed)
+    reason = (f"Gateway answered HTTP {status_code} -- delivery uncertain, "
+              "not retried automatically.")
+    if detail:
+        reason += f" Provider said: {detail}"
+    return "uncertain", message_id, reason
 
 
 def send_via_http(account, to_number, body, sender_id="", timeout=15,
@@ -683,8 +803,16 @@ def send_via_http(account, to_number, body, sender_id="", timeout=15,
             body_text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
         except Exception:
             body_text = ""
+        retry_after = None
+        try:
+            headers = getattr(exc, "headers", None)
+            if headers is not None:
+                retry_after = headers.get("Retry-After")
+        except Exception:
+            retry_after = None
         status, message_id, reason = parse_provider_response(
-            account.get("provider_type"), exc.code, body_text)
+            account.get("provider_type"), exc.code, body_text,
+            retry_after=retry_after)
         return {"status": status, "provider_message_id": message_id,
                 "reason": reason, "account_id": account.get("id"),
                 "to": to_number, "segments": segments}
@@ -753,8 +881,20 @@ def check_caps(account, counts, settings, segments=1, now=None,
     global daily cap of 0 means no global cap.
     """
     day = day or date.today()
-    daily = int(account.get("daily_cap") or 0)
-    monthly = int(account.get("monthly_cap") or 0)
+    # A non-numeric cap used to raise a raw ValueError when
+    # check_caps was called directly (v1.1 I2). Refuse with a
+    # named reason instead; the normal path validates accounts
+    # first, so this is a defence, not the happy path.
+    try:
+        daily = int(account.get("daily_cap") or 0)
+    except (TypeError, ValueError):
+        return False, (f"daily_cap: account '{account.get('name')}' "
+                       "has a daily cap that is not a number")
+    try:
+        monthly = int(account.get("monthly_cap") or 0)
+    except (TypeError, ValueError):
+        return False, (f"monthly_cap: account '{account.get('name')}' "
+                       "has a monthly cap that is not a number")
     if daily > 0 and count_for(counts, account.get("id"), "daily",
                                today_str(day)) + segments > daily:
         return False, (f"daily_cap: account '{account.get('name')}' "
@@ -763,12 +903,18 @@ def check_caps(account, counts, settings, segments=1, now=None,
                                  month_str(day)) + segments > monthly:
         return False, (f"monthly_cap: account '{account.get('name')}' "
                        f"reached its monthly cap of {monthly}")
-    global_cap = int(settings.get("global_daily_cap") or 0)
+    try:
+        global_cap = int(settings.get("global_daily_cap") or 0)
+    except (TypeError, ValueError):
+        return False, "global_daily_cap: the global daily cap is not a number"
     if global_cap > 0 and global_count_for(counts, "daily",
                                            today_str(day)) + segments > global_cap:
         return False, (f"global_daily_cap: reached the global daily "
                        f"cap of {global_cap}")
-    per_minute = int(settings.get("per_minute_limit") or 0)
+    try:
+        per_minute = int(settings.get("per_minute_limit") or 0)
+    except (TypeError, ValueError):
+        return False, "rate_limit: the per-minute limit is not a number"
     if per_minute > 0 and recent_timestamps is not None:
         now_ts = now if now is not None else time.time()
         recent = [t for t in recent_timestamps if now_ts - t < 60]
@@ -819,9 +965,13 @@ class Rotator:
     without the campaign explicitly retrying it as a new
     attempt the user can see."""
 
-    def __init__(self, accounts):
+    def __init__(self, accounts, start_index=0):
         self.accounts = list(accounts or [])
-        self._index = 0
+        # The start index is persisted across campaigns (v1.1
+        # I3): a fresh Rotator used to always start at account
+        # 0, so the first account took the first recipient of
+        # every campaign.
+        self._index = int(start_index or 0)
 
     def usable(self, counts, settings, segments=1, day=None,
                recent_timestamps=None):
@@ -1041,7 +1191,8 @@ def add_suppression(blacklist, phone, reason="manual"):
         entry_phone, _code = normalise_phone(entry.get("phone", ""))
         if entry_phone == normalised:
             return entry, "already_suppressed"
-    entry = {"phone": normalised, "reason": reason,
+    entry = {"id": uuid.uuid4().hex[:12], "phone": normalised,
+             "reason": reason,
              "added": datetime.now().strftime("%Y-%m-%d %H:%M")}
     blacklist.append(entry)
     return entry, "ok"
@@ -1081,10 +1232,19 @@ def build_campaign_recipients(contacts, blacklist):
     return sendable, suppressed
 
 
-def dry_run_estimate(contacts, template_text, blacklist):
+def dry_run_estimate(contacts, template_text, blacklist,
+                     accounts=None, counts=None, settings=None, day=None):
     """Preview a campaign before anything is sent. Returns a
     dict with recipient counts, segment totals and a per-
-    recipient preview (rendered text + segments)."""
+    recipient preview (rendered text + segments).
+
+    When accounts/counts/settings are given, the estimate is
+    also cap-aware (v1.1 L5): "sendable_within_caps" is how
+    many segments the caps actually allow right now, and
+    "cap_limited" says whether the caps bind before the list
+    runs out. Without them the estimate is the raw count only,
+    and cap_limited is False.
+    """
     sendable, suppressed = build_campaign_recipients(contacts, blacklist)
     previews = []
     total_segments = 0
@@ -1095,11 +1255,45 @@ def dry_run_estimate(contacts, template_text, blacklist):
         previews.append({"phone": contact.get("phone", ""),
                          "rendered": rendered, "segments": segments,
                          "missing_fields": missing})
+    sendable_within_caps = total_segments
+    cap_limited = False
+    if accounts is not None and counts is not None and settings is not None:
+        day = day or date.today()
+        headroom = None
+        for account in accounts:
+            if not account.get("enabled", True):
+                continue
+            if account.get("provider_type") == "smpp":
+                continue
+            if validate_account(account):
+                continue
+            daily = int(account.get("daily_cap") or 0)
+            monthly = int(account.get("monthly_cap") or 0)
+            room = None
+            if daily > 0:
+                room = daily - count_for(counts, account.get("id"),
+                                         "daily", today_str(day))
+            if monthly > 0:
+                monthly_room = monthly - count_for(
+                    counts, account.get("id"), "monthly", month_str(day))
+                room = monthly_room if room is None else min(room, monthly_room)
+            if room is not None:
+                headroom = room if headroom is None else headroom + room
+        global_cap = int(settings.get("global_daily_cap") or 0)
+        if global_cap > 0:
+            global_room = global_cap - global_count_for(
+                counts, "daily", today_str(day))
+            headroom = global_room if headroom is None else min(headroom, global_room)
+        if headroom is not None:
+            sendable_within_caps = max(0, min(total_segments, headroom))
+            cap_limited = sendable_within_caps < total_segments
     return {
         "recipients": len(sendable),
         "suppressed": len(suppressed),
         "total_segments": total_segments,
         "previews": previews,
+        "sendable_within_caps": sendable_within_caps,
+        "cap_limited": cap_limited,
     }
 
 
@@ -1112,7 +1306,7 @@ class CampaignRunner:
 
     def __init__(self, campaign, contacts, template_text, accounts,
                  counts, settings, blacklist, sender, on_result=None,
-                 on_done=None):
+                 on_done=None, recent_timestamps=None, start_index=0):
         self.campaign = campaign
         self.contacts = list(contacts)
         self.template_text = template_text
@@ -1128,8 +1322,12 @@ class CampaignRunner:
         self._pause.set()  # set = running; cleared = paused
         self._thread = None
         self.results = []
-        self.recent_timestamps = []
-        self._rotator = Rotator(accounts)
+        # recent_timestamps is a SHARED list (the store's
+        # "recent_sends") when the caller passes one, so the
+        # per-minute window survives the campaign and the app
+        # restart (v1.1 L6). A fresh list keeps tests isolated.
+        self.recent_timestamps = recent_timestamps if recent_timestamps is not None else []
+        self._rotator = Rotator(accounts, start_index=start_index)
 
     def start(self):
         if self._thread is not None:
@@ -1148,7 +1346,41 @@ class CampaignRunner:
         self._stop.set()
         self._pause.set()
 
+    def _skip_remaining(self, remaining, reason):
+        """Append a skipped result for every recipient that
+        will not be attempted (v1.1 M3): a cap stop used to
+        record one skipped row and break, leaving the rest of
+        the queue with no result and no log row at all."""
+        for contact in remaining:
+            rendered, _missing = render_template(self.template_text, contact)
+            _enc, _units, segments, _limit = count_segments(rendered)
+            result = {"phone": contact.get("phone", ""), "status": "skipped",
+                      "reason": reason,
+                      "provider_message_id": None, "account_id": None,
+                      "segments": segments}
+            self.results.append(result)
+            if self.on_result:
+                self.on_result(result)
+
     def _run(self):
+        # An empty template is refused before anything is
+        # attempted (v1.1 L14): every recipient would otherwise
+        # get one provider-rejected failed row each.
+        if not (self.template_text or "").strip():
+            for contact in self.contacts:
+                result = {"phone": contact.get("phone", ""), "status": "skipped",
+                          "reason": "Empty message -- the template text is "
+                                    "empty, nothing was sent.",
+                          "provider_message_id": None, "account_id": None,
+                          "segments": 0}
+                self.results.append(result)
+                if self.on_result:
+                    self.on_result(result)
+            self.campaign["status"] = "done"
+            self.campaign["results"] = list(self.results)
+            if self.on_done:
+                self.on_done(self.results)
+            return
         sendable, suppressed = build_campaign_recipients(
             self.contacts, self.blacklist)
         for contact in suppressed:
@@ -1159,37 +1391,53 @@ class CampaignRunner:
             self.results.append(result)
             if self.on_result:
                 self.on_result(result)
-        for contact in sendable:
+        for index, contact in enumerate(sendable):
             if self._stop.is_set():
                 break
             self._pause.wait()
             if self._stop.is_set():
                 break
+            # Suppression is re-checked for EVERY recipient
+            # immediately before its send (v1.1 M2): a STOP /
+            # blacklist entry added mid-campaign must be
+            # honoured for the recipients still to come.
+            if is_suppressed(contact.get("phone", ""), self.blacklist):
+                result = {"phone": contact.get("phone", ""), "status": "skipped",
+                          "reason": "Suppressed mid-campaign "
+                                    "(blacklist / STOP opt-out).",
+                          "provider_message_id": None, "account_id": None,
+                          "segments": 0}
+                self.results.append(result)
+                if self.on_result:
+                    self.on_result(result)
+                continue
             rendered, missing = render_template(self.template_text, contact)
             _enc, _units, segments, _limit = count_segments(rendered)
+            if not rendered.strip():
+                result = {"phone": contact.get("phone", ""), "status": "skipped",
+                          "reason": "Empty message for this recipient -- "
+                                    "the rendered text is empty, nothing was sent.",
+                          "provider_message_id": None, "account_id": None,
+                          "segments": 0}
+                self.results.append(result)
+                if self.on_result:
+                    self.on_result(result)
+                continue
             account, cap_reason = self._rotator.next_account(
                 self.counts, self.settings, segments=segments,
                 recent_timestamps=self.recent_timestamps)
             if account is None:
-                result = {"phone": contact.get("phone", ""), "status": "skipped",
-                          "reason": f"Stopped at cap: {cap_reason}",
-                          "provider_message_id": None, "account_id": None,
-                          "segments": segments}
-                self.results.append(result)
-                if self.on_result:
-                    self.on_result(result)
+                self._skip_remaining(
+                    sendable[index:],
+                    f"Stopped at cap: {cap_reason}")
                 break
             ok, reason = check_caps(account, self.counts, self.settings,
                                     segments=segments,
                                     recent_timestamps=self.recent_timestamps)
             if not ok:
-                result = {"phone": contact.get("phone", ""), "status": "skipped",
-                          "reason": f"Stopped at cap: {reason}",
-                          "provider_message_id": None,
-                          "account_id": account.get("id"), "segments": segments}
-                self.results.append(result)
-                if self.on_result:
-                    self.on_result(result)
+                self._skip_remaining(
+                    sendable[index:],
+                    f"Stopped at cap: {reason}")
                 break
             try:
                 send_result = self.sender(account, contact.get("phone", ""),
@@ -1245,23 +1493,93 @@ class Store:
     with clamping reported in `load_warning`; secrets are
     stored protected (DPAPI on Windows, obfuscated elsewhere)."""
 
-    def __init__(self, path=None):
+    def __init__(self, path=None, raise_on_error=True):
         self.path = path or DATA_FILE
         self.data = default_data()
         self.load_warning = ""
-        self.load()
+        # load_error is set when the data file could not be
+        # loaded and raise_on_error is False (the GUI path,
+        # v1.1 M1): the app can then offer a restore instead of
+        # crashing at startup with a raw traceback.
+        self.load_error = ""
+        if raise_on_error:
+            self.load()
+        else:
+            try:
+                self.load()
+            except ValueError as exc:
+                self.load_error = str(exc)
+                self.load_warning = str(exc)
+                self.data = default_data()
+
+    def restore_from_backup(self):
+        """Restore the data file from the newest backup.
+
+        Tries smssender_data.json.bak, then the newest file in
+        backups/. Returns (ok, message). The corrupt file is
+        left untouched until a good backup is confirmed, so a
+        failed restore never destroys the only copy.
+        """
+        candidates = []
+        bak = self.path + ".bak"
+        if os.path.exists(bak):
+            candidates.append(bak)
+        backup_dir = os.path.join(os.path.dirname(os.path.abspath(self.path)),
+                                  "backups")
+        if os.path.isdir(backup_dir):
+            for name in sorted(os.listdir(backup_dir)):
+                if name.startswith("smssender-backup-"):
+                    candidates.append(os.path.join(backup_dir, name))
+        if not candidates:
+            return False, "No backup was found to restore from."
+        for candidate in reversed(candidates):
+            try:
+                with open(candidate, encoding="utf-8") as fh:
+                    raw = json.load(fh)
+                validate_data_payload(raw)
+            except (ValueError, OSError, UnicodeDecodeError):
+                continue
+            try:
+                shutil.copyfile(candidate, self.path)
+                self.load_error = ""
+                self.load()
+                return True, f"Restored from {os.path.basename(candidate)}."
+            except (ValueError, OSError) as exc:
+                return False, f"Restore failed: {exc}"
+        return False, "No usable backup was found to restore from."
 
     def load(self):
         self.load_warning = ""
         if not os.path.exists(self.path):
             self.data = default_data()
             return self.data
-        with open(self.path, encoding="utf-8") as fh:
-            raw = json.load(fh)
+        try:
+            with open(self.path, encoding="utf-8") as fh:
+                raw = json.load(fh)
+        except json.JSONDecodeError as exc:
+            # Named refusal, not a raw traceback (v1.1 M1).
+            # The file is left in place; the caller decides
+            # whether to restore from a backup or start fresh.
+            raise ValueError(
+                f"Data file is corrupt (not valid JSON at line "
+                f"{exc.lineno}, column {exc.colno}: {exc.msg}). "
+                "Restore from a backup (smssender_data.json.bak or "
+                "backups/) or start fresh -- the corrupt file was "
+                "not changed.") from None
+        except UnicodeDecodeError as exc:
+            raise ValueError(
+                f"Data file is not valid UTF-8 text ({exc}). Restore "
+                "from a backup or start fresh -- the corrupt file "
+                "was not changed.") from None
         validate_data_payload(raw)
         data = default_data()
+        # Unknown top-level fields are warned about, not
+        # dropped silently (v1.1 I1).
+        unknown = [k for k in raw if k not in data]
         data.update({k: v for k, v in raw.items() if k in data})
         warnings = []
+        if unknown:
+            warnings.append("unknown data fields ignored: " + ", ".join(sorted(unknown)))
         clamped = []
         for key, value in list(data.get("settings", {}).items()):
             if key not in DEFAULT_SETTINGS:
@@ -1285,6 +1603,26 @@ class Store:
                 normalised, _code = normalise_phone(contact.get("phone", ""))
                 if normalised is not None:
                     contact["phone"] = normalised
+        # Blacklist entries created before v1.1 have no id; give
+        # them one so selection-by-id works (v1.1 H1).
+        for entry in data.get("blacklist", []):
+            if not entry.get("id"):
+                entry["id"] = uuid.uuid4().hex[:12]
+        # Legacy plain-text secrets are warned about, not
+        # silently accepted (v1.1 L8): re-saving the account
+        # protects them.
+        for account in data.get("accounts", []):
+            for key in ("api_key", "api_secret", "smpp_password"):
+                value = account.get(key, "")
+                if value and not is_secret_protected(value):
+                    warnings.append(
+                        f"account '{account.get('name', '')}' {key} is "
+                        "stored unprotected -- open and re-save the "
+                        "account to protect it")
+        # Prune per-minute timestamps older than the window.
+        now = time.time()
+        data["recent_sends"] = [t for t in data.get("recent_sends", [])
+                                if now - float(t) < 3600]
         self.load_warning = "; ".join(warnings)
         self.data = data
         return self.data
@@ -1337,21 +1675,22 @@ def report_rows(log, campaigns=None):
     for row in log:
         day = str(row.get("at", ""))[:10]
         by_day.setdefault(day, {"accepted": 0, "failed": 0,
-                                "uncertain": 0, "skipped": 0, "segments": 0})
+                                "uncertain": 0, "skipped": 0, "queued": 0,
+                                "segments": 0})
         by_day[day][row.get("status", "uncertain")] = \
             by_day[day].get(row.get("status", "uncertain"), 0) + 1
         by_day[day]["segments"] += int(row.get("segments", 0) or 0)
         account = row.get("account_id") or "(none)"
         by_account.setdefault(account, {"accepted": 0, "failed": 0,
                                         "uncertain": 0, "skipped": 0,
-                                        "segments": 0})
+                                        "queued": 0, "segments": 0})
         by_account[account][row.get("status", "uncertain")] = \
             by_account[account].get(row.get("status", "uncertain"), 0) + 1
         by_account[account]["segments"] += int(row.get("segments", 0) or 0)
         campaign = row.get("campaign") or "(none)"
         by_campaign.setdefault(campaign, {"accepted": 0, "failed": 0,
                                           "uncertain": 0, "skipped": 0,
-                                          "segments": 0})
+                                          "queued": 0, "segments": 0})
         by_campaign[campaign][row.get("status", "uncertain")] = \
             by_campaign[campaign].get(row.get("status", "uncertain"), 0) + 1
         by_campaign[campaign]["segments"] += int(row.get("segments", 0) or 0)
@@ -1415,9 +1754,20 @@ _TkBase = tk.Tk if tk is not None else object
 class App(_TkBase):
     def __init__(self, store_path=None):
         super().__init__()
-        self.store = Store(store_path)
-        self.store.load()
+        # A corrupt data file must not lock the user out at
+        # startup (v1.1 M1): load with raise_on_error=False and
+        # offer a restore / fresh start below, after the window
+        # exists so a dialog can be shown.
+        self.store = Store(store_path, raise_on_error=False)
+        self.load_error = self.store.load_error
         self.settings = self.store.data["settings"]
+        # Log appends happen on the worker thread while saves
+        # happen on the main thread (v1.1 I7): guard them.
+        self._log_lock = threading.Lock()
+        # Results already written to the log, so the close-path
+        # merge appends only the remainder by index, never by
+        # phone+status matching (v1.1 I9).
+        self._logged_results = 0
         self._theme = self.settings.get("theme", "Light")
         self.title(f"{APP_NAME} v{APP_VERSION}")
         self.geometry("980x640")
@@ -1429,8 +1779,35 @@ class App(_TkBase):
         self._build()
         self._apply_theme()
         self.refresh_all()
-        if self.store.load_warning:
+        if self.load_error:
+            self._handle_load_error()
+        elif self.store.load_warning:
             self._set_status(f"Load warning: {self.store.load_warning}")
+
+    def _handle_load_error(self):
+        """Offer a restore after a corrupt data file (v1.1 M1).
+
+        The corrupt file was left untouched by Store.load. Yes
+        = restore from the newest backup; No = start fresh with
+        an empty store (the corrupt file stays on disk, named
+        in the status line, so nothing is silently lost)."""
+        message = (f"The data file could not be loaded:\n{self.load_error}\n\n"
+                   "Restore from the newest backup?")
+        if messagebox.askyesno("Data file could not be loaded", message):
+            ok, note = self.store.restore_from_backup()
+            if ok:
+                self.settings = self.store.data["settings"]
+                self._theme = self.settings.get("theme", "Light")
+                self.refresh_all()
+                self._set_status(f"Data restored: {note}")
+                return
+            messagebox.showwarning("Restore failed",
+                                   f"{note} Starting with an empty store. "
+                                   "The corrupt file was not changed.")
+        self._set_status(
+            f"Started with an empty store -- data file could not be "
+            f"loaded ({self.store.path}). Restore a backup over it "
+            "and reopen the app to recover your data.")
 
     # -- theme ------------------------------------------------------
     def _apply_theme(self):
@@ -1453,6 +1830,21 @@ class App(_TkBase):
                         foreground=theme["input_text"])
         style.configure("TCombobox", fieldbackground=theme["input_bg"],
                         foreground=theme["input_text"])
+        style.configure("TCheckbutton", background=theme["bg"],
+                        foreground=theme["text"])
+        style.map("TCheckbutton",
+                  background=[("active", theme["bg"])])
+        # Dark theme used to leave the notebook tabs, tree
+        # headings and status strip light (v1.1 L12).
+        style.configure("Treeview.Heading", background=theme["surface_muted"],
+                        foreground=theme["text"])
+        style.map("TNotebook.Tab",
+                  background=[("selected", theme["surface"]),
+                              ("!selected", theme["surface_muted"])],
+                  foreground=[("selected", theme["text"]),
+                              ("!selected", theme["muted"])])
+        style.configure("Status.TLabel", background=theme["surface_muted"],
+                        foreground=theme["text"])
         self.configure(background=theme["bg"])
         for widget in self.winfo_children():
             self._theme_widget(widget, theme)
@@ -1465,6 +1857,14 @@ class App(_TkBase):
         if cls in ("Frame", "LabelFrame", "TFrame"):
             try:
                 widget.configure(background=theme["bg"])
+            except Exception:
+                pass
+        if cls == "Canvas":
+            # The Settings canvas is a raw tk.Canvas: it kept
+            # its default light background in Dark theme (v1.1 L12).
+            try:
+                widget.configure(background=theme["bg"],
+                                 highlightbackground=theme["bg"])
             except Exception:
                 pass
         if cls == "Label":
@@ -1640,7 +2040,8 @@ class App(_TkBase):
         self._build_blacklist()
         self._build_reports()
         self._build_settings()
-        self.status_label = ttk.Label(self, text="Ready.", anchor="w")
+        self.status_label = ttk.Label(self, text="Ready.", anchor="w",
+                                      style="Status.TLabel")
         self.status_label.pack(fill="x", padx=6, pady=(0, 4))
         self.bind("<Control-t>", lambda _e: self._toggle_theme())
         self.bind("<Control-T>", lambda _e: self._toggle_theme())
@@ -1705,7 +2106,9 @@ class App(_TkBase):
             ("sender", "Sender ID", 110, "w", False),
         ])
         self._bind_cell_tooltip(self.account_tree,
-                                {"endpoint": "endpoint", "name": "name"})
+                                {"endpoint": "endpoint", "name": "name",
+                                 "caps": "caps", "sender": "sender",
+                                 "provider": "provider", "enabled": "enabled"})
         self.account_tree.bind("<Double-1>", lambda _e: self._edit_account())
 
     def _selected_account(self):
@@ -1713,18 +2116,27 @@ class App(_TkBase):
         if not selection:
             messagebox.showinfo("No account", "Select an account first.")
             return None
-        index = self.account_tree.index(selection[0])
-        return self.store.data["accounts"][index]
+        for account in self.store.data["accounts"]:
+            if account.get("id") == selection[0]:
+                return account
+        messagebox.showinfo("No account",
+                            "That account no longer exists -- refresh and try again.")
+        return None
 
     def _account_dialog(self, account=None):
         dialog = tk.Toplevel(self)
         dialog.title("Edit account" if account else "Add account")
-        dialog.geometry("520x560")
+        dialog.geometry("520x660")
         dialog.transient(self)
         dialog.grab_set()
         fields = {}
         values = account or new_account()
         row = 0
+        # Secret fields are masked, and editing an account shows
+        # a blank secret field instead of the stored obf:/dpapi:
+        # gibberish (v1.1 L8). A blank secret on save keeps the
+        # stored value.
+        secret_keys = ("api_key", "api_secret", "smpp_password")
         for key, label in (("name", "Name"), ("endpoint", "Endpoint URL"),
                            ("api_key", "API key / account SID"),
                            ("api_secret", "API secret / auth token"),
@@ -1733,11 +2145,21 @@ class App(_TkBase):
                            ("smpp_system_id", "SMPP system ID"),
                            ("smpp_password", "SMPP password")):
             ttk.Label(dialog, text=label).grid(row=row, column=0, sticky="w", padx=6, pady=3)
-            entry = ttk.Entry(dialog, width=40)
-            entry.insert(0, str(values.get(key, "") or ""))
+            entry = ttk.Entry(dialog, width=40,
+                              show="*" if key in secret_keys else "")
+            stored = str(values.get(key, "") or "")
+            if key in secret_keys and is_secret_protected(stored):
+                stored = ""
+            entry.insert(0, stored)
             entry.grid(row=row, column=1, sticky="ew", padx=6, pady=3)
             fields[key] = entry
             row += 1
+        ttk.Label(dialog,
+                  text="Secret fields are masked. Leave a secret blank "
+                       "to keep the stored value.",
+                  wraplength=480, justify="left").grid(
+            row=row, column=0, columnspan=2, sticky="w", padx=6, pady=3)
+        row += 1
         ttk.Label(dialog, text="Provider").grid(row=row, column=0, sticky="w", padx=6, pady=3)
         ptype_var = tk.StringVar(value=values.get("provider_type", "twilio"))
         ttk.Combobox(dialog, textvariable=ptype_var, values=PROVIDER_TYPES,
@@ -1755,6 +2177,18 @@ class App(_TkBase):
         ttk.Entry(dialog, textvariable=monthly_var, width=12).grid(
             row=row, column=1, sticky="w", padx=6, pady=3)
         row += 1
+        # SMPP port and TLS were not editable in v1.0 (v1.1 L10):
+        # the port was stuck at the 2775 default.
+        ttk.Label(dialog, text="SMPP port").grid(
+            row=row, column=0, sticky="w", padx=6, pady=3)
+        smpp_port_var = tk.StringVar(value=str(values.get("smpp_port", 2775)))
+        ttk.Entry(dialog, textvariable=smpp_port_var, width=12).grid(
+            row=row, column=1, sticky="w", padx=6, pady=3)
+        row += 1
+        smpp_tls_var = tk.BooleanVar(value=bool(values.get("smpp_tls", False)))
+        ttk.Checkbutton(dialog, text="SMPP TLS", variable=smpp_tls_var).grid(
+            row=row, column=1, sticky="w", padx=6, pady=3)
+        row += 1
         ttk.Label(dialog,
                   text="SMPP accounts store config only in v1.0 -- "
                        "they refuse to send.",
@@ -1770,13 +2204,28 @@ class App(_TkBase):
             try:
                 data["daily_cap"] = int(daily_var.get() or 0)
                 data["monthly_cap"] = int(monthly_var.get() or 0)
+                data["smpp_port"] = int(smpp_port_var.get() or 2775)
             except ValueError:
-                messagebox.showwarning("Bad cap", "Caps must be whole numbers.")
+                messagebox.showwarning("Bad number",
+                                       "Caps and the SMPP port must be whole numbers.")
                 return
+            data["smpp_tls"] = bool(smpp_tls_var.get())
             # Secrets are protected at rest, never stored plain.
-            for secret_key in ("api_secret", "smpp_password"):
-                if data.get(secret_key) and not is_secret_protected(data[secret_key]):
-                    data[secret_key] = protect_secret(data[secret_key])
+            # api_key is protected too: for a generic profile it
+            # IS the Bearer token (v1.1 L8). A blank secret keeps
+            # the stored value; a typed one is protected, and a
+            # DPAPI failure that falls back to obfuscation is
+            # warned about instead of downgrading silently.
+            fell_back = []
+            for secret_key in ("api_key", "api_secret", "smpp_password"):
+                entered = data.get(secret_key, "")
+                if entered and not is_secret_protected(entered):
+                    protected, did_fall_back = protect_secret_warn(entered)
+                    data[secret_key] = protected
+                    if did_fall_back:
+                        fell_back.append(secret_key)
+                elif not entered and account is not None:
+                    data[secret_key] = account.get(secret_key, "")
             problems = validate_account(data)
             if problems:
                 messagebox.showwarning("Account incomplete", "\n".join(problems))
@@ -1788,6 +2237,12 @@ class App(_TkBase):
             self.store.save()
             self.refresh_all()
             dialog.destroy()
+            if fell_back:
+                messagebox.showwarning(
+                    "Secret stored obfuscated, not encrypted",
+                    "Windows DPAPI failed for: " + ", ".join(fell_back) +
+                    ". Those secrets are stored obfuscated only -- "
+                    "not encrypted -- until DPAPI works again.")
             self._set_status(f"Account '{data['name']}' saved.")
 
         ttk.Button(dialog, text="Save", command=_save).grid(
@@ -1833,19 +2288,26 @@ class App(_TkBase):
         _frame, self.list_tree = self._make_tree(self.tab_contacts, [
             ("name", "List", 180, "w", True),
             ("count", "Contacts", 80, "e", False),
-            ("duplicates", "Duplicates removed", 140, "e", False),
+            ("duplicates", "Duplicates", 100, "e", False),
             ("invalid", "Invalid rows", 100, "e", False),
             ("created", "Created", 140, "w", False),
         ])
-        self._bind_cell_tooltip(self.list_tree, {"name": "name"})
+        self._bind_cell_tooltip(self.list_tree,
+                                {"name": "name", "count": "count",
+                                 "duplicates": "duplicates",
+                                 "invalid": "invalid", "created": "created"})
 
     def _selected_list(self):
         selection = self.list_tree.selection()
         if not selection:
             messagebox.showinfo("No list", "Select a list first.")
             return None
-        index = self.list_tree.index(selection[0])
-        return self.store.data["lists"][index]
+        for lst in self.store.data["lists"]:
+            if lst.get("id") == selection[0]:
+                return lst
+        messagebox.showinfo("No list",
+                            "That list no longer exists -- refresh and try again.")
+        return None
 
     def _import_contacts(self):
         path = filedialog.askopenfilename(
@@ -1872,7 +2334,17 @@ class App(_TkBase):
     def _new_list(self):
         name = simpledialog.askstring("New list", "List name:")
         if name:
-            self.store.data["lists"].append(new_list(name.strip(), []))
+            name = name.strip()
+            # Campaigns bind lists by name (first match wins),
+            # so two lists must not share a name (v1.1 L17).
+            if any(lst.get("name", "").strip().lower() == name.lower()
+                   for lst in self.store.data["lists"]):
+                messagebox.showwarning(
+                    "Duplicate list name",
+                    f"A list named '{name}' already exists. "
+                    "List names must be unique.")
+                return
+            self.store.data["lists"].append(new_list(name, []))
             self.store.save()
             self.refresh_all()
 
@@ -1880,7 +2352,15 @@ class App(_TkBase):
         lst = self._selected_list()
         if lst is None:
             return
-        if messagebox.askyesno("Delete list", f"Delete list '{lst.get('name')}'?"):
+        using = [c.get("name", "") for c in self.store.data["campaigns"]
+                 if c.get("list_id") == lst.get("id")]
+        text = f"Delete list '{lst.get('name')}'?"
+        if using:
+            # Warn instead of leaving a campaign pointing at a
+            # deleted list (v1.1 L13).
+            text += (f"\nWarning: {len(using)} campaign(s) use this list: "
+                     + ", ".join(using) + ".")
+        if messagebox.askyesno("Delete list", text):
             self.store.data["lists"].remove(lst)
             self.store.save()
             self.refresh_all()
@@ -1919,15 +2399,20 @@ class App(_TkBase):
             ("fields", "Fields", 150, "w", False),
         ])
         self._bind_cell_tooltip(self.template_tree,
-                                {"text": "text", "name": "name"})
+                                {"text": "text", "name": "name",
+                                 "fields": "fields"})
 
     def _selected_template(self):
         selection = self.template_tree.selection()
         if not selection:
             messagebox.showinfo("No template", "Select a template first.")
             return None
-        index = self.template_tree.index(selection[0])
-        return self.store.data["templates"][index]
+        for template in self.store.data["templates"]:
+            if template.get("id") == selection[0]:
+                return template
+        messagebox.showinfo("No template",
+                            "That template no longer exists -- refresh and try again.")
+        return None
 
     def _template_dialog(self, template=None):
         dialog = tk.Toplevel(self)
@@ -1964,6 +2449,24 @@ class App(_TkBase):
             if not name:
                 messagebox.showwarning("No name", "Give the template a name.")
                 return
+            # Duplicate template names are refused: campaigns
+            # bind templates by name, first match wins (v1.1 L17).
+            if any(t.get("name", "").strip().lower() == name.lower()
+                   and t is not template
+                   for t in self.store.data["templates"]):
+                messagebox.showwarning(
+                    "Duplicate template name",
+                    f"A template named '{name}' already exists. "
+                    "Template names must be unique.")
+                return
+            # An empty message is refused before it can be sent
+            # (v1.1 L14).
+            if not text.strip():
+                messagebox.showwarning(
+                    "Empty template",
+                    "The template text is empty -- nothing would be "
+                    "sent. Write a message first.")
+                return
             if template is None:
                 self.store.data["templates"].append(new_template(name, text))
             else:
@@ -1988,8 +2491,13 @@ class App(_TkBase):
         template = self._selected_template()
         if template is None:
             return
-        if messagebox.askyesno("Delete template",
-                               f"Delete template '{template.get('name')}'?"):
+        using = [c.get("name", "") for c in self.store.data["campaigns"]
+                 if c.get("template_id") == template.get("id")]
+        text = f"Delete template '{template.get('name')}'?"
+        if using:
+            text += (f"\nWarning: {len(using)} campaign(s) use this template: "
+                     + ", ".join(using) + ".")
+        if messagebox.askyesno("Delete template", text):
             self.store.data["templates"].remove(template)
             self.store.save()
             self.refresh_all()
@@ -2000,14 +2508,27 @@ class App(_TkBase):
             return
         lists = self.store.data["lists"]
         contact = {}
-        if lists and lists[0].get("contacts"):
-            contact = lists[0]["contacts"][0]
+        list_name = ""
+        # Preview against the list selected in Contacts when
+        # there is one, else the first list that has contacts
+        # (v1.1 L15): the first list's first contact was used
+        # even when it was empty and another list had contacts.
+        selected = self.list_tree.selection()
+        ordered = list(lists)
+        if selected:
+            ordered.sort(key=lambda lst: 0 if lst.get("id") == selected[0] else 1)
+        for lst in ordered:
+            if lst.get("contacts"):
+                contact = lst["contacts"][0]
+                list_name = lst.get("name", "")
+                break
         rendered, missing = render_template(template.get("text", ""), contact)
         encoding, units, segments, _limit = count_segments(rendered)
         note = f"\nMissing fields shown as [missing]: {', '.join(missing)}" if missing else ""
+        source = f"\nPreview contact from list '{list_name}'." if list_name else ""
         messagebox.showinfo("Template preview",
                             f"{rendered}\n\n{encoding}, {units} units, "
-                            f"{segments} segment(s){note}")
+                            f"{segments} segment(s){note}{source}")
 
     # -- Campaigns --------------------------------------------------
     def _build_campaigns(self):
@@ -2028,7 +2549,10 @@ class App(_TkBase):
             ("status", "Status", 90, "w", False),
             ("created", "Created", 140, "w", False),
         ])
-        self._bind_cell_tooltip(self.campaign_tree, {"name": "name"})
+        self._bind_cell_tooltip(self.campaign_tree,
+                                {"name": "name", "list": "list",
+                                 "template": "template", "status": "status",
+                                 "created": "created"})
         self.campaign_progress = ttk.Progressbar(self.tab_campaigns, mode="determinate")
         self.campaign_progress.pack(fill="x", pady=4)
         self.campaign_status_label = ttk.Label(self.tab_campaigns, text="Idle.")
@@ -2039,8 +2563,12 @@ class App(_TkBase):
         if not selection:
             messagebox.showinfo("No campaign", "Select a campaign first.")
             return None
-        index = self.campaign_tree.index(selection[0])
-        return self.store.data["campaigns"][index]
+        for campaign in self.store.data["campaigns"]:
+            if campaign.get("id") == selection[0]:
+                return campaign
+        messagebox.showinfo("No campaign",
+                            "That campaign no longer exists -- refresh and try again.")
+        return None
 
     def _list_by_id(self, list_id):
         for lst in self.store.data["lists"]:
@@ -2106,6 +2634,14 @@ class App(_TkBase):
             return None, None
         return lst, template
 
+    def _estimate_for(self, lst, template):
+        """Cap-aware dry-run estimate for a campaign's parts."""
+        return dry_run_estimate(
+            lst.get("contacts", []), template.get("text", ""),
+            self.store.data["blacklist"],
+            accounts=self.store.data["accounts"],
+            counts=self.store.data["counts"], settings=self.settings)
+
     def _dry_run_campaign(self):
         campaign = self._selected_campaign()
         if campaign is None:
@@ -2115,15 +2651,20 @@ class App(_TkBase):
             messagebox.showwarning("Campaign incomplete",
                                    "The campaign's list or template is missing.")
             return
-        estimate = dry_run_estimate(lst.get("contacts", []),
-                                    template.get("text", ""),
-                                    self.store.data["blacklist"])
+        estimate = self._estimate_for(lst, template)
+        cap_note = ""
+        if estimate["cap_limited"]:
+            cap_note = (f"\nCaps allow only "
+                        f"{estimate['sendable_within_caps']} of "
+                        f"{estimate['total_segments']} segments right now.")
         messagebox.showinfo(
             "Dry run -- nothing sent",
             f"Campaign '{campaign.get('name')}'\n"
             f"Recipients: {estimate['recipients']}\n"
             f"Suppressed: {estimate['suppressed']}\n"
             f"Total segments: {estimate['total_segments']}\n"
+            f"Sendable within caps: {estimate['sendable_within_caps']} segments"
+            f"{cap_note}\n"
             f"First message preview:\n"
             f"{estimate['previews'][0]['rendered'] if estimate['previews'] else '(no recipients)'}")
 
@@ -2136,6 +2677,14 @@ class App(_TkBase):
             messagebox.showwarning("Campaign incomplete",
                                    "The campaign's list or template is missing.")
             return
+        # An empty template is refused before anything is sent
+        # (v1.1 L14).
+        if not (template.get("text", "") or "").strip():
+            messagebox.showwarning(
+                "Empty template",
+                "The campaign's template text is empty -- nothing "
+                "would be sent. Write a message first.")
+            return
         if not any(a.get("enabled", True) and a.get("provider_type") != "smpp"
                    for a in self.store.data["accounts"]):
             messagebox.showwarning(
@@ -2147,14 +2696,37 @@ class App(_TkBase):
                 and self._runner._thread.is_alive():
             messagebox.showinfo("Already running", "A campaign is already running.")
             return
-        if not messagebox.askyesno(
-                "Send campaign",
-                f"Send campaign '{campaign.get('name')}' to "
-                f"{len(lst.get('contacts', []))} contacts? "
-                "Suppressed numbers are skipped. Caps are enforced."):
+        estimate = self._estimate_for(lst, template)
+        # The confirm now uses the dry-run numbers (v1.1 L4):
+        # sendable / suppressed / segments, not the raw list
+        # size (which counted suppressed numbers too).
+        confirm_text = (
+            f"Send campaign '{campaign.get('name')}'?\n"
+            f"Sendable recipients: {estimate['recipients']}\n"
+            f"Suppressed (skipped): {estimate['suppressed']}\n"
+            f"Total segments: {estimate['total_segments']}\n"
+            f"Sendable within caps: {estimate['sendable_within_caps']} segments")
+        if estimate["cap_limited"]:
+            confirm_text += ("\nCaps will stop the campaign before the "
+                             "list runs out.")
+        if campaign.get("status") == "done":
+            # Re-running a finished campaign re-sends to
+            # everyone (v1.1 L4): warn, do not hide it.
+            confirm_text += ("\nWarning: this campaign has already been "
+                             "sent (status 'done'). Sending again re-sends "
+                             "to the whole list.")
+        if self.settings.get("dry_run_default", True):
+            # dry_run_default was a dead setting in v1.0 (v1.1
+            # M4): when it is on, the dry run IS the confirm --
+            # nothing sends until the user confirms the estimate.
+            if not messagebox.askyesno("Dry run -- send after confirming",
+                                       confirm_text + "\n\nSend now?"):
+                return
+        elif not messagebox.askyesno("Send campaign", confirm_text):
             return
         campaign["status"] = "running"
         self.campaign_status_label.configure(text="Sending...")
+        self._logged_results = 0
         self._runner = CampaignRunner(
             campaign, lst.get("contacts", []), template.get("text", ""),
             self.store.data["accounts"], self.store.data["counts"],
@@ -2162,24 +2734,47 @@ class App(_TkBase):
             sender=lambda a, to, body, sid: send_via_http(
                 a, to, body, sid, timeout=int(self.settings.get("http_timeout", 15))),
             on_result=self._on_campaign_result,
-            on_done=self._on_campaign_done)
+            on_done=self._on_campaign_done,
+            # The per-minute window is the store's persisted
+            # list (v1.1 L6) and rotation continues from the
+            # persisted index (v1.1 I3).
+            recent_timestamps=self.store.data["recent_sends"],
+            start_index=int(self.store.data.get("rotator_index", 0) or 0))
         self._runner.start()
 
     def _on_campaign_result(self, result):
         campaign = self._runner.campaign if self._runner else None
-        self.store.data["log"].append(_log_row(
-            result.get("phone", ""), result.get("status", "uncertain"),
-            result.get("reason", ""), account_id=result.get("account_id"),
-            campaign=campaign.get("name", "") if campaign else "",
-            segments=result.get("segments", 0),
-            provider_message_id=result.get("provider_message_id")))
-        self.after(0, self.refresh_all)
+        # The worker thread appends while the main thread saves
+        # (v1.1 I7): guard the log with the lock, and count the
+        # rows written so the close-path merge knows where to
+        # resume (v1.1 I9).
+        with self._log_lock:
+            self.store.data["log"].append(_log_row(
+                result.get("phone", ""), result.get("status", "uncertain"),
+                result.get("reason", ""), account_id=result.get("account_id"),
+                campaign=campaign.get("name", "") if campaign else "",
+                segments=result.get("segments", 0),
+                provider_message_id=result.get("provider_message_id")))
+            self._logged_results += 1
+        # after() needs the main loop: in the smoke harness
+        # there is none, so a worker-thread after() raises
+        # RuntimeError there. Degrade to "refresh on the next
+        # manual refresh" instead of a traceback (v1.1).
+        try:
+            self.after(0, self.refresh_all)
+        except RuntimeError:
+            pass
 
     def _on_campaign_done(self, _results):
-        self.after(0, self._campaign_finished)
+        try:
+            self.after(0, self._campaign_finished)
+        except RuntimeError:
+            pass
 
     def _campaign_finished(self):
         self._finish_campaign_on_close()
+        if self._runner is not None:
+            self.store.data["rotator_index"] = self._runner._rotator._index
         self.store.save()
         self.refresh_all()
         self.campaign_status_label.configure(text="Done.")
@@ -2187,24 +2782,22 @@ class App(_TkBase):
 
     def _finish_campaign_on_close(self):
         """Merge runner results that arrived after the last
-        on_result callback (close path). Results already in the
-        log (same phone + status in the tail) are not added
-        twice."""
+        on_result callback (close path). Results are merged by
+        INDEX, not by phone+status matching (v1.1 I9): the old
+        match dropped a genuinely identical second result.
+        Only results beyond _logged_results are appended."""
         if self._runner is None or not self._runner.results:
             return
         campaign = self._runner.campaign
-        for result in self._runner.results:
-            tail = self.store.data["log"][-len(self._runner.results):]
-            if any(r.get("phone") == result.get("phone")
-                   and r.get("status") == result.get("status")
-                   for r in tail):
-                continue
-            self.store.data["log"].append(_log_row(
-                result.get("phone", ""), result.get("status", "uncertain"),
-                result.get("reason", ""), account_id=result.get("account_id"),
-                campaign=campaign.get("name", "") if campaign else "",
-                segments=result.get("segments", 0),
-                provider_message_id=result.get("provider_message_id")))
+        with self._log_lock:
+            for result in self._runner.results[self._logged_results:]:
+                self.store.data["log"].append(_log_row(
+                    result.get("phone", ""), result.get("status", "uncertain"),
+                    result.get("reason", ""), account_id=result.get("account_id"),
+                    campaign=campaign.get("name", "") if campaign else "",
+                    segments=result.get("segments", 0),
+                    provider_message_id=result.get("provider_message_id")))
+            self._logged_results = len(self._runner.results)
 
     def _pause_campaign(self):
         if self._runner is not None:
@@ -2236,7 +2829,9 @@ class App(_TkBase):
             ("reason", "Reason", 220, "w", True),
             ("added", "Added", 150, "w", False),
         ])
-        self._bind_cell_tooltip(self.blacklist_tree, {"reason": "reason"})
+        self._bind_cell_tooltip(self.blacklist_tree,
+                                {"reason": "reason", "phone": "phone",
+                                 "added": "added"})
 
     def _add_blacklist(self):
         raw = simpledialog.askstring("Suppress a number",
@@ -2260,8 +2855,15 @@ class App(_TkBase):
         if not selection:
             messagebox.showinfo("No number", "Select a number first.")
             return
-        index = self.blacklist_tree.index(selection[0])
-        entry = self.store.data["blacklist"][index]
+        entry = None
+        for candidate in self.store.data["blacklist"]:
+            if candidate.get("id") == selection[0]:
+                entry = candidate
+                break
+        if entry is None:
+            messagebox.showinfo("No number",
+                                "That entry no longer exists -- refresh and try again.")
+            return
         if messagebox.askyesno("Remove suppression",
                                f"Stop suppressing {entry.get('phone')}?"):
             self.store.data["blacklist"].remove(entry)
@@ -2276,7 +2878,8 @@ class App(_TkBase):
             return
         with open(path, encoding="utf-8-sig", errors="replace") as fh:
             text = fh.read()
-        contacts, _invalid, _dupes, _notes = parse_contacts_csv(text)
+        contacts, _invalid, _dupes, _notes = parse_contacts_csv(
+            text, self.settings.get("default_country_code", "1"))
         added = 0
         for contact in contacts:
             entry, outcome = add_suppression(self.store.data["blacklist"],
@@ -2319,7 +2922,10 @@ class App(_TkBase):
             ("segments", "Segs", 50, "e", False),
             ("reason", "Reason", 220, "w", True),
         ])
-        self._bind_cell_tooltip(self.log_tree, {"reason": "reason"})
+        self._bind_cell_tooltip(self.log_tree,
+                                {"reason": "reason", "at": "at",
+                                 "phone": "phone", "campaign": "campaign",
+                                 "status": "status", "segments": "segments"})
 
     def _export_log(self):
         path = filedialog.asksaveasfilename(
@@ -2341,18 +2947,30 @@ class App(_TkBase):
     # -- Settings ---------------------------------------------------
     def _build_settings(self):
         canvas = tk.Canvas(self.tab_settings)
+        self._settings_canvas = canvas
+        # The scrollbar is shown only when the content overflows
+        # (v1.1 L18): a permanent track was shown even when the
+        # settings fit at 900x600.
         scrollbar = ttk.Scrollbar(self.tab_settings, orient="vertical",
                                   command=canvas.yview)
+        self._settings_scrollbar = scrollbar
         canvas.configure(yscrollcommand=scrollbar.set)
         canvas.pack(side="left", fill="both", expand=True)
-        scrollbar.pack(side="right", fill="y")
         inner = ttk.Frame(canvas)
         canvas.create_window((0, 0), window=inner, anchor="nw")
         inner.bind("<Configure>",
-                   lambda _e: canvas.configure(scrollregion=canvas.bbox("all")))
-        canvas.bind_all("<MouseWheel>",
-                        lambda e: canvas.yview_scroll(-1 * (e.delta // 120), "units"),
-                        add="+")
+                   lambda _e: (canvas.configure(scrollregion=canvas.bbox("all")),
+                               self._update_settings_scrollbar()))
+        # The wheel binding used to be bind_all, so it scrolled
+        # the settings canvas even with the mouse over another
+        # tab (v1.1 L18). It now fires only while Settings is
+        # the selected tab.
+        def _on_settings_wheel(event):
+            if self.nb.select() != str(self.tab_settings):
+                return
+            canvas.yview_scroll(-1 * (event.delta // 120), "units")
+        canvas.bind_all("<MouseWheel>", _on_settings_wheel, add="+")
+        self._update_settings_scrollbar()
         specs = [
             ("default_country_code", "Default country code (e.g. 1 for +1)"),
             ("global_daily_cap", "Global daily cap in segments (0 = no cap)"),
@@ -2365,9 +2983,6 @@ class App(_TkBase):
             var = tk.StringVar(value=str(self.settings.get(key, "")))
             entry = ttk.Entry(inner, textvariable=var, width=30)
             entry.pack(anchor="w", padx=6)
-            entry.bind("<MouseWheel>",
-                       lambda e: canvas.yview_scroll(-1 * (e.delta // 120), "units"),
-                       add="+")
             self._setting_vars[key] = var
         self._dry_run_var = tk.BooleanVar(value=bool(self.settings.get("dry_run_default", True)))
         ttk.Checkbutton(inner, text="Dry-run by default for new campaigns",
@@ -2389,9 +3004,31 @@ class App(_TkBase):
         ttk.Button(button_bar, text="Toggle theme",
                    command=self._toggle_theme).pack(side="left", padx=4)
 
+    def _update_settings_scrollbar(self):
+        """Show the settings scrollbar only when the content
+        overflows the canvas (v1.1 L18)."""
+        canvas = getattr(self, "_settings_canvas", None)
+        scrollbar = getattr(self, "_settings_scrollbar", None)
+        if canvas is None or scrollbar is None:
+            return
+        try:
+            region = canvas.bbox("all")
+            if not region or region[3] - region[1] <= canvas.winfo_height():
+                scrollbar.pack_forget()
+            else:
+                scrollbar.pack(side="right", fill="y")
+        except Exception:
+            pass
+
     def _save_settings(self):
+        # Validate EVERYTHING first (v1.1 L9): the old code
+        # applied valid values in memory and changed the theme
+        # before discovering an invalid field, then returned
+        # without saving -- so the in-memory settings differed
+        # from the file until restart, when they vanished.
         clamped = []
         invalid = []
+        pending = {}
         for key, var in self._setting_vars.items():
             raw = var.get()
             coerced, valid, was_clamped = coerce_setting(key, raw)
@@ -2400,20 +3037,23 @@ class App(_TkBase):
                 continue
             if was_clamped:
                 clamped.append(f"{key} ({raw} -> {coerced})")
+            pending[key] = coerced
+        if invalid:
+            messagebox.showwarning(
+                "Settings not saved",
+                "Nothing was saved. These settings could not be read "
+                "as numbers/text: " + ", ".join(invalid) +
+                ". Fix them and save again.")
+            return
+        for key, coerced in pending.items():
             self.settings[key] = coerced
-            var.set(str(coerced))
+            self._setting_vars[key].set(str(coerced))
         self.settings["dry_run_default"] = bool(self._dry_run_var.get())
         new_theme = self._theme_var.get()
         if new_theme in THEMES and new_theme != self._theme:
             self._theme = new_theme
             self.settings["theme"] = new_theme
             self._apply_theme()
-        if invalid:
-            messagebox.showwarning(
-                "Settings not saved",
-                "These settings could not be read as numbers/text: "
-                + ", ".join(invalid) + ". Fix them and save again.")
-            return
         self.store.save()
         self.refresh_all()
         if clamped:
@@ -2447,7 +3087,11 @@ class App(_TkBase):
         data = self.store.data
         total_segments = sum(int(e.get("segments", 0) or 0)
                              for e in data.get("counts", []))
-        self.dash_total_label.configure(text=f"Segments sent: {total_segments}")
+        # "Segments sent" is caps-records derived; the Reports
+        # text is log-derived -- label the source so the two
+        # can never silently disagree (v1.1 I4).
+        self.dash_total_label.configure(
+            text=f"Segments sent: {total_segments} (caps records)")
         caps_lines = []
         for account in data.get("accounts", []):
             caps_lines.append(f"{account.get('name')}: "
@@ -2471,25 +3115,31 @@ class App(_TkBase):
              "Yes" if a.get("enabled", True) else "No",
              cap_summary(a, data.get("counts", []), self.settings),
              a.get("sender_id", ""))
-            for a in data.get("accounts", [])])
+            for a in data.get("accounts", [])],
+            ids=[a.get("id", "") for a in data.get("accounts", [])])
         self._refresh_tree(self.list_tree, [
             (lst.get("name", ""), str(len(lst.get("contacts", []))),
              str(lst.get("duplicates_removed", 0)),
              str(lst.get("invalid_rows", 0)), lst.get("created", ""))
-            for lst in data.get("lists", [])])
+            for lst in data.get("lists", [])],
+            ids=[lst.get("id", "") for lst in data.get("lists", [])])
         self._refresh_tree(self.template_tree, [
             (t.get("name", ""), t.get("text", ""),
              ", ".join(template_fields(t.get("text", ""))))
-            for t in data.get("templates", [])])
+            for t in data.get("templates", [])],
+            ids=[t.get("id", "") for t in data.get("templates", [])])
         self._refresh_tree(self.campaign_tree, [
             (c.get("name", ""),
              (self._list_by_id(c.get("list_id", "")) or {}).get("name", "-"),
              (self._template_by_id(c.get("template_id", "")) or {}).get("name", "-"),
              c.get("status", ""), c.get("created", ""))
-            for c in data.get("campaigns", [])])
+            for c in data.get("campaigns", [])],
+            ids=[c.get("id", "") for c in data.get("campaigns", [])])
         self._refresh_tree(self.blacklist_tree, [
             (e.get("phone", ""), e.get("reason", ""), e.get("added", ""))
-            for e in data.get("blacklist", [])])
+            for e in data.get("blacklist", [])],
+            ids=[e.get("id", "") or e.get("phone", "")
+                 for e in data.get("blacklist", [])])
         self._refresh_tree(self.log_tree, [
             (row.get("at", ""), row.get("phone", ""), row.get("campaign", ""),
              row.get("status", ""), str(row.get("segments", "")),
@@ -2504,20 +3154,47 @@ class App(_TkBase):
                     tree.item(item, tags=(tag,))
         self.report_text.configure(state="normal")
         self.report_text.delete("1.0", "end")
+        # Per-campaign counts were computed and then discarded
+        # in v1.0 (v1.1 L7); account rows showed a raw hex id.
+        # Both are rendered now, with account names (falling
+        # back to the id only for deleted accounts), and queued
+        # counts are shown too (v1.1 I10).
+        account_names = {a.get("id", ""): a.get("name", "")
+                         for a in data.get("accounts", [])}
+        def _row_line(row):
+            text = (f"accepted {row['accepted']}, failed {row['failed']}, "
+                    f"uncertain {row['uncertain']}, skipped {row['skipped']}")
+            if row.get("queued"):
+                text += f", queued {row['queued']}"
+            return text + f", segments {row['segments']}"
         report_lines = ["Per day:"]
         for day in sorted(report["by_day"]):
-            row = report["by_day"][day]
+            report_lines.append(f"  {day}: {_row_line(report['by_day'][day])}")
+        report_lines.append("Per campaign:")
+        for campaign in sorted(report["by_campaign"]):
             report_lines.append(
-                f"  {day}: accepted {row['accepted']}, failed {row['failed']}, "
-                f"uncertain {row['uncertain']}, skipped {row['skipped']}")
+                f"  {campaign}: {_row_line(report['by_campaign'][campaign])}")
         report_lines.append("Per account:")
         for account in sorted(report["by_account"]):
-            row = report["by_account"][account]
+            name = account_names.get(account) or account
             report_lines.append(
-                f"  {account}: accepted {row['accepted']}, failed {row['failed']}, "
-                f"uncertain {row['uncertain']}, skipped {row['skipped']}")
+                f"  {name}: {_row_line(report['by_account'][account])}")
+        log_segments = sum(int(r.get("segments", 0) or 0)
+                           for r in data.get("log", []))
+        if log_segments != total_segments:
+            # Dashboard (caps records) and Reports (send log)
+            # can legitimately differ -- say so, and say why,
+            # instead of letting the two disagree silently
+            # (v1.1 I4).
+            report_lines.append(
+                f"Note: caps records total {total_segments} segments; "
+                f"the send log totals {log_segments} segments. The two "
+                "differ when a log row was cleared, a counts entry "
+                "was hand-edited, or a send was recorded in one "
+                "place only.")
         self.report_text.insert("1.0", "\n".join(report_lines))
         self.report_text.configure(state="disabled")
+        self._update_settings_scrollbar()
         for label, rows in ((self._accounts_empty_label, data.get("accounts", [])),
                             (self._lists_empty_label, data.get("lists", [])),
                             (self._templates_empty_label, data.get("templates", [])),
@@ -2534,10 +3211,17 @@ class App(_TkBase):
             f"suppressed: {len(data.get('blacklist', []))}.")
 
     @staticmethod
-    def _refresh_tree(tree, rows):
+    def _refresh_tree(tree, rows, ids=None):
+        """Rebuild a tree. When `ids` is given, each row's tree
+        item id IS the record id, so selection looks the record
+        up by id and never by visual row index (v1.1 H1: sorting
+        a table then selecting a row acted on the wrong record)."""
         tree.delete(*tree.get_children(""))
-        for row in rows:
-            tree.insert("", "end", values=row)
+        for index, row in enumerate(rows):
+            if ids is not None:
+                tree.insert("", "end", iid=ids[index], values=row)
+            else:
+                tree.insert("", "end", values=row)
 
     # -- close ------------------------------------------------------
     def _on_close(self):

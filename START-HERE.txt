@@ -1,4 +1,4 @@
-SMSSender Pro v1.0.0 by Tetra Technology
+SMSSender Pro v1.1.0 by Tetra Technology
 =========================================
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 
@@ -9,12 +9,13 @@ the same as delivered).
 
 WHAT IS INSIDE
 --------------
-smssender-pro.py    The app itself (v1.0.0)
+smssender-pro.py    The app itself (v1.1.0)
                     Python 3.9+, standard library only, no pip installs.
 RUN.bat             Windows launcher - double-click this to start.
 README-FIRST-RUN.txt
                     First-run guide: Python, gateway account, first sends.
-CHANGELOG-v1.0.txt  What is in v1.0.0, and its honest limits.
+CHANGELOG-v1.1.txt  What is in v1.1.0, and its honest limits.
+CHANGELOG-v1.0.txt  What was in v1.0.0.
 README.md           Full documentation.
 SETTINGS.txt        Where your data lives, backup/restore.
 SEND-LIMITS.txt     Provider caps the app enforces.

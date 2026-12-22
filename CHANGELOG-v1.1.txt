@@ -1,0 +1,153 @@
+SMSSender Pro v1.1.0 — 23 December 2026
+============================================
+
+The first improvement release, by Tetra Technology. The v1.1
+audit (20 December 2026) found real ground in the brand-new
+v1.0 surface -- one High, four Mediums, eighteen Lows and
+thirteen Infos -- and every finding is fixed here, each
+reproduced with a failing test first. No finding was dropped.
+
+What v1.1.0 fixes
+- H1, sort-then-select: sorting a table and then selecting a
+  row acted on the WRONG record (the visual row index was
+  used against the unsorted list), so sorting and then
+  deleting could delete the wrong account, list, template
+  or campaign. Selection is now by record id everywhere:
+  accounts, lists, templates, campaigns, blacklist.
+- M1, corrupt data file: a corrupt or truncated
+  smssender_data.json crashed the app at startup with a raw
+  traceback and locked the user out of every list, template
+  and campaign. The app now refuses with a named message
+  and offers to restore from a backup or start fresh.
+  Item shapes inside lists are validated on load, so a bad
+  contact no longer raises a raw AttributeError.
+- M2, mid-campaign STOP: a STOP / blacklist entry added
+  while a campaign is running is now re-checked for every
+  remaining recipient, and a recipient suppressed after the
+  run started is recorded as "Suppressed mid-campaign".
+  Sending after consent is withdrawn was a compliance
+  problem, not a cosmetic one.
+- M3, cap-stop accounting: when a campaign stops at a cap
+  or rate limit, every remaining recipient now gets a
+  skipped result and a log row -- in v1.0 only one skipped
+  result was recorded and the rest simply vanished while
+  the campaign ended "done". SETTINGS.txt no longer says
+  the queue "pauses" at the limit: it stops.
+- M4, dry_run_default: the setting was shown, saved, and
+  never read -- campaigns sent immediately. When it is on
+  (the default), Send campaign now shows the dry-run
+  estimate first and only sends after you confirm it.
+- L1, transient HTTP errors: 429 rate-limit and 408 timeout
+  are now reported "uncertain" (retryable -- try again
+  later, honouring Retry-After when the provider sends
+  one) instead of "failed" like a permanent refusal. 5xx
+  responses keep the provider's detail, and nested error
+  objects are flattened to their message instead of
+  rendering as a raw Python dict. A bare {"id": ...} with
+  no message-id field is no longer treated as a provider
+  message id.
+- L2, sender validation: an account sender_id is now
+  validated as 1-11 alphanumeric characters or a valid
+  E.164 number (12- and 24-character senders passed in
+  v1.0 and were rejected per recipient by the provider).
+  A Twilio endpoint that already ends in /Messages.json
+  no longer gets it appended a second time.
+- L3, no-auth generic providers: the API key is now
+  optional for generic JSON/form profiles, as the payload
+  builder already treated it -- an IP-whitelisted or
+  no-auth gateway can be configured.
+- L4, re-running a campaign: the confirm now warns that
+  the campaign was already sent and shows the dry-run
+  numbers (sendable / suppressed / segments) instead of
+  counting every contact including suppressed ones.
+- L5, cap-aware dry run: the dry run reports how many
+  segments are sendable within the caps, not just the raw
+  recipient count.
+- L6, per-minute limit persisted: the per-minute window
+  (recent_sends) and the rotation position
+  (rotator_index) are now stored in the data file, so the
+  limit survives restarts and applies across campaigns
+  instead of resetting with every campaign run.
+- L7, Reports: the per-campaign section is now rendered
+  (it was computed and discarded in v1.0), and
+  per-account rows show the account name instead of a
+  raw 12-hex id. README's "per-campaign reports" claim
+  is now true.
+- L8, secrets: the API key is now protected at rest like
+  the API secret and SMPP password (for a generic profile
+  the API key IS the Bearer token). Secret fields are
+  masked in dialogs and show blank on edit instead of
+  the stored obf:... gibberish. A DPAPI failure that
+  falls back to obfuscation warns instead of downgrading
+  silently, and a legacy plain-text secret warns on load.
+- L9, settings save: all fields are validated first; if
+  any field is invalid nothing is applied and nothing is
+  saved, and the invalid field is named. In v1.0 the
+  valid fields were applied in memory and then silently
+  lost when the save was refused.
+- L10, SMPP dialog: port and TLS are now editable in the
+  account dialog (SMPP is still config-only; the wire
+  transport is not implemented).
+- L11, tooltips and headings: tooltips are bound on every
+  text column (Accounts Sender ID/Caps, Campaigns
+  List/Template, Lists counts, Blacklist Phone/Added and
+  more), and the Contacts heading "Duplicates removed"
+  no longer clips to "Duplicates remove" at 900x600.
+- L12, dark theme: the status bar, notebook tabs, tree
+  headings, Settings canvas and checkbuttons are now
+  themed in Dark mode (they stayed light in v1.0).
+  One nit remains: the Theme combobox field stays light
+  in Dark mode; its value is still readable.
+- L13, delete warnings: deleting a list or template warns
+  with the count and names of the campaigns that use it.
+- L14, empty message: an empty rendered message is now
+  refused before sending, with a named message.
+- L15, template preview: the preview now uses the
+  selected list's first contact and names the preview
+  list, instead of always the first list's first contact.
+- L16, blacklist import: CSV import now honours the
+  configured default country code, as Contacts import
+  already did.
+- L17, duplicate names: duplicate list and template names
+  are now refused (case-insensitive); in v1.0 a campaign
+  silently bound to the first list with a shared name.
+- L18, Settings scrolling: the Settings canvas scrollbar
+  now shows only on overflow, and the mouse wheel no
+  longer leaks scrolling to other tabs.
+- Infos: unknown top-level data fields are warned about
+  instead of dropped silently; check_caps refuses a
+  non-numeric cap with a named message; the Dashboard
+  "Segments sent" label now says where the number comes
+  from and Reports notes when the caps records and the
+  send log disagree; queued counts are shown in Reports;
+  closing mid-send no longer loses in-flight results or
+  drops identical phone+status rows on the close path;
+  the empty docs/ directory is removed.
+
+Tests and packaging
+- 211 unit tests (was 182), stdlib unittest, no network,
+  all sends via fakes -- new V11GatewayTests,
+  V11CapsTests, V11RunnerTests, V11StoreTests and
+  V11ReportTests, each finding reproduced with a failing
+  test first. GUI smoke test extended (sort-then-select,
+  dry-run confirm, invalid-settings save, per-campaign
+  report, close-path results) and run under xvfb at
+  900x600 in both themes, screenshots read back. Ruff
+  bug-catching subsets clean. CI on 9 legs (Ubuntu
+  3.9/3.12/3.13/3.14, Windows 3.9/3.12/3.13/3.14, macOS
+  3.12), draft release on tag push via one deterministic
+  packaging script. App 3,264 lines by wc -l (v1.0:
+  2,579 by the build report, 2,580 by wc -l -- the
+  difference is a trailing-newline counting difference).
+  Data schema stays v1; v1.0 data loads as-is.
+
+Honest limits (unchanged from v1.0)
+- "Accepted by the gateway" is not "delivered". Delivery
+  depends on the carrier and the handset; unless your
+  provider reports a delivery receipt, the app reports
+  accepted, not delivered.
+- SMPP transport is not implemented.
+- Not yet verified on a real Windows PC: a live gateway
+  send, or the GUI on Windows. See WINDOWS-ACCEPTANCE.md.
+  The shipped screenshot.png is a headless (xvfb) capture,
+  not a real Windows screenshot.

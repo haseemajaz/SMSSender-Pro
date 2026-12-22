@@ -12,12 +12,20 @@ smssender-backup-YYYY-MM-DD_HHMMSS_ffffff.json - created by Backup data,
 WHAT IS IN smssender_data.json
 ----------------------------------
 settings, accounts, lists, templates, campaigns, blacklist, log,
-counts. Schema v1.
-Gateway credentials ARE stored: API keys in plain text fields of
-the account record, API secrets / SMPP passwords protected --
-Windows DPAPI encryption on Windows, base64 obfuscation elsewhere.
-Obfuscation is NOT encryption, and the app says so in the UI and
-README. Keep the data file private either way.
+counts, recent_sends, rotator_index. Schema v1.
+Gateway credentials ARE stored, protected at rest: API key, API
+secret and SMPP password are all protected -- Windows DPAPI
+encryption on Windows, base64 obfuscation elsewhere. (The API
+key is the Bearer token on a generic profile, so it is a
+secret too.) A DPAPI failure that falls back to obfuscation
+warns instead of downgrading silently, and a legacy plain-text
+secret stored by an older version warns on load. Obfuscation
+is NOT encryption, and the app says so in the UI and README.
+Keep the data file private either way. recent_sends holds the
+timestamps of the per-minute window (v1.1: the per-minute
+limit is persisted, so it survives restarts and applies
+across campaigns); rotator_index keeps the rotation position
+across campaigns.
 
 SETTINGS
 --------
@@ -26,15 +34,21 @@ default_country_code  Country code added to numbers typed without
 global_daily_cap      Cap on segments sent per day across all
                       accounts (default 1000). 0 = no global cap.
 per_minute_limit      Max sends started per minute (default 30,
-                      range 1-600). The queue pauses at the limit
-                      with a named rate_limit reason.
+                      range 1-600). The queue stops at the limit
+                      with a named rate_limit reason, and every
+                      remaining recipient is recorded as skipped.
+                      The window is persisted, so it survives
+                      restarts and applies across campaigns.
 http_timeout          Per-send HTTP timeout, seconds (default 15,
                       range 1-120).
 sender_id             Default sender ID shown on messages
                       (default SMSSender, max 11 characters).
 theme                 Light or Dark.
-dry_run_default       Dry-run is the default first step for a new
-                      campaign (default on).
+dry_run_default       When on (default), Send campaign shows the
+                      dry-run estimate first and only sends after
+                      you confirm it. (In v1.0 this setting was
+                      shown and saved but never read; v1.1
+                      honours it.)
 
 OUT-OF-RANGE NUMBERS ARE CLAMPED, AND THE APP SAYS SO
 ----------------------------------------------------
@@ -48,12 +62,23 @@ A value that cannot be read as a number is refused with an
 error instead. Ranges: global_daily_cap 0-100000,
 per_minute_limit 1-600, http_timeout 1-120.
 
+SETTINGS ARE VALIDATED BEFORE THEY ARE APPLIED
+----------------------------------------------
+Saving in Settings checks every field first. If any field
+is invalid, nothing is applied and nothing is saved -- the
+invalid field is named in the error, and the file keeps the
+last good values. (In v1.0 the valid fields were applied in
+memory and then silently lost when the save was refused.)
+
 BACKUP / RESTORE
 ----------------
 Dashboard or Settings > Backup data: saves a timestamped copy.
-Restore data: not in the UI in v1.0 -- restore by closing the
-app, copying a backup over smssender_data.json, and reopening.
-A backup from a newer app version is refused on load.
+Restore data: if the data file is corrupt, the app offers at
+startup to restore from a backup or start fresh -- no raw
+traceback, and you are never locked out. You can still restore
+by hand: close the app, copy a backup over
+smssender_data.json, and reopen. A backup from a newer app
+version is refused on load.
 
 RESET / START FRESH
 -------------------

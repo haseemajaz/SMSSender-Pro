@@ -1,4 +1,4 @@
-SMSSender Pro v1.0.0 - First Run
+SMSSender Pro v1.1.0 - First Run
 ================================
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 
@@ -20,9 +20,10 @@ Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 
      API key / API secret from your Vonage dashboard.
    - Generic HTTP (JSON or form): your provider's send endpoint
      and API key.
-   - SMPP: you can store the config, but v1.0 does NOT implement
+   - SMPP: you can store the config, but v1.1 does NOT implement
      the SMPP wire transport - an SMPP account refuses to send.
-     Use an HTTP gateway account to send.
+     Use an HTTP gateway account to send. Port and TLS can be
+     set in the account dialog.
    Set a daily cap per account (your provider's cap - see
    SEND-LIMITS.txt). The app enforces caps BEFORE sending.
 

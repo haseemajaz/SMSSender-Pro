@@ -155,6 +155,110 @@ app.campaign_tree.selection_set(app.campaign_tree.get_children()[0])
 app._dry_run_campaign()
 app.update()
 
+# v1.1 H1: sorting a table then selecting a row acts on the
+# record shown, not the unsorted row at that index. Accounts
+# Zebra / Alpha / Mid, sorted by Name -> Alpha first; selecting
+# the visible first row must return "Alpha Gateway".
+app.store.data["accounts"] = [
+    ss.new_account(name="Zebra Gateway", provider_type="twilio"),
+    ss.new_account(name="Alpha Gateway", provider_type="twilio"),
+    ss.new_account(name="Mid Gateway", provider_type="twilio"),
+]
+app.refresh_all()
+app.update()
+app._sort_tree(app.account_tree, "name")
+assert [app.account_tree.set(i, "name")
+        for i in app.account_tree.get_children("")] == \
+    ["Alpha Gateway", "Mid Gateway", "Zebra Gateway"], \
+    "accounts did not sort by name"
+app.account_tree.selection_set(app.account_tree.get_children()[0])
+ss.messagebox.showinfo = lambda *a, **k: None
+selected = app._selected_account()
+assert selected is not None and selected["name"] == "Alpha Gateway", \
+    f"sort-then-select returned {selected and selected['name']!r}, not Alpha Gateway"
+# Restore the single seeded account for the rest of the smoke test.
+app.store.data["accounts"] = [account]
+app.refresh_all()
+app.update()
+
+# v1.1 L7: Reports shows per-campaign counts and the account
+# NAME, never a raw hex id.
+assert "Per campaign:" in app.report_text.get("1.0", "end"), \
+    "Reports has no per-campaign section"
+assert "Test Gateway" in app.report_text.get("1.0", "end"), \
+    "Reports shows the raw account id instead of its name"
+assert account["id"] not in app.report_text.get("1.0", "end"), \
+    "Reports still shows the raw account id"
+
+# v1.1 I9: the close-path merge must not drop a genuinely
+# identical second result (same phone + status).
+app._runner = ss.CampaignRunner(
+    ss.new_campaign("T", "l", "t"), [], "Hi", [account], [], dict(ss.DEFAULT_SETTINGS),
+    [], lambda *a: {"status": "accepted"})
+app._runner.results = [
+    {"phone": "+15551234567", "status": "accepted", "reason": "ok",
+     "provider_message_id": "SM1", "account_id": account["id"], "segments": 1},
+    {"phone": "+15551234567", "status": "accepted", "reason": "ok",
+     "provider_message_id": "SM2", "account_id": account["id"], "segments": 1},
+]
+app._logged_results = 0
+before = len(app.store.data["log"])
+app._finish_campaign_on_close()
+assert len(app.store.data["log"]) == before + 2, \
+    "close-path merge dropped an identical second result"
+app._runner = None
+app.store.data["log"] = app.store.data["log"][:1]
+
+# v1.1 L9: saving settings with one invalid field must apply
+# NOTHING -- the valid values stay as they were, in memory
+# and on disk, until every field is valid.
+app._setting_vars["http_timeout"].set("not-a-number")
+app._setting_vars["global_daily_cap"].set("777")
+app._save_settings()
+assert app.settings["http_timeout"] == 15, \
+    "invalid settings save applied the valid values anyway"
+assert app.settings["global_daily_cap"] == 500, \
+    "invalid settings save applied the valid values anyway"
+app._setting_vars["http_timeout"].set("15")
+app._setting_vars["global_daily_cap"].set("500")
+app._save_settings()
+assert app.settings["global_daily_cap"] == 500
+
+# v1.1 M4: dry_run_default is honoured. With it on, sending a
+# campaign first shows the dry-run estimate as the confirm;
+# with it off, the plain send confirm is shown. Nothing is
+# really sent: send_via_http is stubbed to a fake.
+seen_titles = []
+real_askyesno = ss.messagebox.askyesno
+ss.messagebox.askyesno = lambda title, *a, **k: (seen_titles.append(title), True)[1]
+real_send = ss.send_via_http
+ss.send_via_http = lambda a, to, body, sid, timeout=15: {
+    "status": "accepted", "provider_message_id": "SM9",
+    "reason": "Accepted by the gateway", "account_id": a["id"],
+    "to": to, "segments": 1}
+app.settings["dry_run_default"] = True
+app.campaign_tree.selection_set(app.campaign_tree.get_children()[0])
+app._send_campaign()
+assert seen_titles and seen_titles[-1].startswith("Dry run"), \
+    f"dry_run_default on did not show the dry-run confirm: {seen_titles}"
+if app._runner is not None and app._runner._thread is not None:
+    app._runner._thread.join(timeout=5)
+app.settings["dry_run_default"] = False
+app._send_campaign()
+assert seen_titles[-1] == "Send campaign", \
+    f"dry_run_default off did not show the plain confirm: {seen_titles}"
+if app._runner is not None and app._runner._thread is not None:
+    app._runner._thread.join(timeout=5)
+ss.messagebox.askyesno = real_askyesno
+ss.send_via_http = real_send
+app._runner = None
+# The two M4 test campaigns each logged a row; restore the
+# seeded single-row log before the close check below.
+app.update()
+app.store.data["log"] = app.store.data["log"][:1]
+app.refresh_all()
+app.update()
+
 # Closing saves the data file intact.
 app._on_close()
 reopened = ss.Store()

@@ -18,9 +18,16 @@ Plivo                       per-plan              enter your plan cap
 Sinch                       per-plan              enter your plan cap
 Infobip                     per-plan              enter your plan cap
 Generic HTTP provider       no fixed cap          enter your provider cap
-SMPP provider               n/a in v1.0           SMPP transport is not
-                                                  implemented in v1.0
+SMPP provider               config-only           SMPP transport is not
+                                                  implemented; port and TLS
+                                                  are editable in the
+                                                  account dialog (v1.1)
 
 Per-message limits: a single SMS is 160 GSM-7 characters (70 UCS-2).
 Longer messages are sent as concatenated segments (153 GSM-7 / 67
 UCS-2 per segment) and each segment counts against the caps.
+
+The per-minute rate limit is persisted in the data file
+(recent_sends), so it survives restarts and applies across
+campaigns, unlike the daily/monthly caps it is not reset by
+starting a new campaign.
