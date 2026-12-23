@@ -7,6 +7,17 @@ v1.0 surface -- one High, four Mediums, eighteen Lows and
 thirteen Infos -- and every finding is fixed here, each
 reproduced with a failing test first. No finding was dropped.
 
+Windows CI catch, fixed in this release: the first CI runs
+failed on all four Windows legs on one test,
+test_protect_warn_reports_no_fallback_off_windows. It was
+a TEST bug, not a product bug -- the off-Windows test had
+no skip guard so it ran on Windows too, and DPAPI raises
+on the CI service account (no loaded user profile), so the
+fallback genuinely happened and the product reported it
+honestly. The test is now skipped on Windows and two
+regression tests simulate the Windows branch (DPAPI success
+reports no fallback, DPAPI failure reports the fallback).
+
 What v1.1.0 fixes
 - H1, sort-then-select: sorting a table and then selecting a
   row acted on the WRONG record (the visual row index was
@@ -125,7 +136,7 @@ What v1.1.0 fixes
   the empty docs/ directory is removed.
 
 Tests and packaging
-- 211 unit tests (was 182), stdlib unittest, no network,
+- 213 unit tests (was 182), stdlib unittest, no network,
   all sends via fakes -- new V11GatewayTests,
   V11CapsTests, V11RunnerTests, V11StoreTests and
   V11ReportTests, each finding reproduced with a failing

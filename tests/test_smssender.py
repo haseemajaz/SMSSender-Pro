@@ -7,10 +7,12 @@ import importlib.util
 import io
 import json
 import os
+import sys
 import tempfile
 import time
 import unittest
 import urllib.error
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 spec = importlib.util.spec_from_file_location(
@@ -1531,9 +1533,36 @@ class V11StoreTests(unittest.TestCase):
         store = ss.Store(self.path)
         self.assertIn("unprotected", store.load_warning)
 
+    @unittest.skipIf(sys.platform.startswith("win"),
+                      "off-Windows scope: on Windows DPAPI may fall "
+                      "back honestly when the service account has no "
+                      "loaded profile, so fell_back may be True there")
     def test_protect_warn_reports_no_fallback_off_windows(self):
         _value, fell_back = ss.protect_secret_warn("tok-123")
         self.assertFalse(fell_back)
+
+    def test_protect_warn_dpapi_success_no_fallback_on_windows(self):
+        # v1.1 Windows CI fix: the guarded test above no longer
+        # covers Windows, so simulate it — DPAPI success must
+        # report no fallback and a dpapi: value.
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(ss, "_dpapi_protect",
+                                  return_value="dpapi:AAAA"):
+            value, fell_back = ss.protect_secret_warn("tok-123")
+        self.assertFalse(fell_back)
+        self.assertTrue(value.startswith("dpapi:"))
+
+    def test_protect_warn_dpapi_failure_falls_back_on_windows(self):
+        # v1.1 Windows CI fix: DPAPI raising on Windows (e.g. the
+        # CI service account, profile not loaded) must fall back
+        # to obfuscation and REPORT the fallback honestly.
+        with mock.patch.object(sys, "platform", "win32"), \
+                mock.patch.object(
+                    ss, "_dpapi_protect",
+                    side_effect=OSError("DPAPI CryptProtectData failed")):
+            value, fell_back = ss.protect_secret_warn("tok-123")
+        self.assertTrue(fell_back)
+        self.assertTrue(value.startswith("obf:"))
 
     def test_unprotect_info_flags_plain_text(self):
         _value, was_plain = ss.unprotect_secret_info("plain-token")
