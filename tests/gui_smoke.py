@@ -3,6 +3,7 @@ cycle every tab, toggle theme, assert tab content, table fit at
 900x600, one tooltip per tree, and settings clamping.
 No network, no SMS is ever sent, temp data."""
 import importlib.util
+import json
 import os
 import tempfile
 
@@ -223,6 +224,136 @@ app._setting_vars["http_timeout"].set("15")
 app._setting_vars["global_daily_cap"].set("500")
 app._save_settings()
 assert app.settings["global_daily_cap"] == 500
+
+# v1.2 L3: the sort indicator must stay true after a refresh.
+# Sorting accounts by name, then refreshing, used to revert
+# the rows to data order while the Name arrow stayed.
+app.store.data["accounts"] = [
+    ss.new_account(name="Zebra Gateway", provider_type="twilio"),
+    ss.new_account(name="Alpha Gateway", provider_type="twilio"),
+    ss.new_account(name="Mid Gateway", provider_type="twilio"),
+]
+app.refresh_all()
+app.update()
+app._sort_tree(app.account_tree, "name")
+_sorted_order = [app.account_tree.set(i, "name")
+                 for i in app.account_tree.get_children("")]
+_sorted_arrow = app.account_tree.heading("name")["text"]
+app.refresh_all()
+app.update()
+assert [app.account_tree.set(i, "name")
+        for i in app.account_tree.get_children("")] == _sorted_order, \
+    "refresh unsorted the table while the arrow stayed"
+assert app.account_tree.heading("name")["text"] == _sorted_arrow, \
+    "sort arrow changed after refresh"
+app.store.data["accounts"] = [account]
+app.refresh_all()
+app.update()
+
+# v1.2 L6: the Theme combobox field must follow the Dark theme
+# -- the clam map left the readonly field light grey.
+app._toggle_theme()
+app.update()
+assert app._theme == "Dark"
+import tkinter.ttk as _ttk
+_readonly_bg = None
+for _entry in _ttk.Style(app).map("TCombobox", "fieldbackground"):
+    _states, _value = _entry[:-1], _entry[-1]
+    if "readonly" in _states and "focus" not in _states:
+        _readonly_bg = _value
+assert _readonly_bg == ss.THEMES["Dark"]["input_bg"], \
+    f"combobox readonly field is {_readonly_bg!r}, not the dark input colour"
+app._toggle_theme()
+app.update()
+assert app._theme == "Light"
+
+# v1.2 I3: the cell tooltip follows the theme -- in Dark mode
+# its window is dark, not the hardcoded light yellow. The
+# endpoint must be long enough to clip at this window width,
+# or no tooltip appears at all.
+app._toggle_theme()
+app.update()
+app.nb.select(1)  # Accounts tab
+app.update()
+_long_endpoint = ("https://api.example.com/very/long/endpoint/path/"
+                  "that/does/not/fit/anywhere")
+account["endpoint"] = _long_endpoint
+app.refresh_all()
+app.update()
+_row = app.account_tree.get_children()[0]
+_bbox = app.account_tree.bbox(_row, column="#3")  # endpoint column
+assert _bbox, "no bbox for the account row"
+app.account_tree.event_generate("<Motion>", x=_bbox[0] + 5, y=_bbox[1] + 5)
+app.update()
+_tip = app.account_tree._tooltip_tip["win"]
+assert _tip is not None, "no cell tooltip appeared on hover"
+_tip_label = _tip.winfo_children()[0]
+assert _tip_label.cget("background") == ss.THEMES["Dark"]["surface"], \
+    f"tooltip window is {_tip_label.cget('background')!r}, not the dark surface"
+assert _long_endpoint in _tip_label.cget("text"), \
+    "tooltip does not show the clipped cell text"
+app.account_tree.event_generate("<Leave>", x=0, y=0)
+app.update()
+account["endpoint"] = "https://api.example.com/x"
+app.refresh_all()
+app.update()
+app._toggle_theme()
+app.update()
+assert app._theme == "Light"
+
+# v1.2 L7: the status bar must make a long load warning
+# readable -- click shows the full text in a dialog.
+_long_warning = "Load warning: " + "; ".join(
+    f"account 'Gateway {i}' api_key is stored unprotected" for i in range(3))
+app._set_status(_long_warning)
+assert app.status_label.bind("<Button-1>"), "status bar has no click binding"
+assert app.status_label.bind("<Enter>"), "status bar has no hover tooltip"
+_seen_status = []
+ss.messagebox.showinfo = lambda title, text, *a, **k: _seen_status.append((title, text))
+app.status_label.event_generate("<Button-1>", x=5, y=5)
+app.update()
+assert _seen_status and _seen_status[0][1] == _long_warning, \
+    "clicking the status bar did not show the full warning"
+
+# v1.2 I6: campaign-result refreshes are coalesced -- two
+# results in one event-loop turn schedule one refresh, not two.
+app._runner = None
+app._logged_results = 0
+_calls = []
+_real_after = app.after
+app.after = lambda ms, func=None, *a: (_calls.append(func), None)[1]
+app._on_campaign_result({"phone": "+15551234567", "status": "accepted",
+                         "reason": "ok", "account_id": account["id"],
+                         "segments": 1, "provider_message_id": "SM1"})
+app._on_campaign_result({"phone": "+15551234568", "status": "accepted",
+                         "reason": "ok", "account_id": account["id"],
+                         "segments": 1, "provider_message_id": "SM2"})
+assert len(_calls) == 1, f"two results scheduled {len(_calls)} refreshes, not 1"
+assert getattr(app, "_refresh_pending", False), "refresh was not marked pending"
+app.after = _real_after
+_calls[0]()  # run the scheduled refresh
+app.update()
+assert not getattr(app, "_refresh_pending", False), "refresh flag stuck on"
+app.store.data["log"] = app.store.data["log"][:1]  # restore seeded log
+app.refresh_all()
+app.update()
+
+# v1.2 M1: a data file with the right shape but wrong-typed
+# values must not crash the app at startup -- it refuses with
+# a named load error and offers a restore.
+_bad_path = os.path.join(tmp, "bad_data.json")
+_bad = ss.default_data()
+_bad["counts"] = [{"account_id": "a", "date": "2026-12-24",
+                   "month": "2026-12", "segments": "abc"}]
+with open(_bad_path, "w", encoding="utf-8") as fh:
+    json.dump(_bad, fh)
+ss.messagebox.askyesno = lambda *a, **k: False  # start fresh, no restore
+_bad_app = ss.App(store_path=_bad_path)
+_bad_app.update()
+assert _bad_app.load_error, "wrong-typed data file produced no load error"
+assert "whole number" in _bad_app.load_error, \
+    f"load error does not name the bad value: {_bad_app.load_error!r}"
+_bad_app.destroy()
 
 # v1.1 M4: dry_run_default is honoured. With it on, sending a
 # campaign first shows the dry-run estimate as the confirm;

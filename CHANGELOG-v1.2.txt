@@ -1,0 +1,135 @@
+SMSSender Pro v1.2.0 — 24 December 2026
+============================================
+
+The second improvement release, by Tetra Technology. The v1.2
+audit (24 December 2026) probed fresh ground the v1.1 study
+never covered -- no High, two Mediums, twelve Lows and ten
+Infos -- and every finding is fixed here, each reproduced
+with a failing test first. No finding was dropped.
+
+What v1.2.0 fixes
+- M1, wrong-typed values in a valid data file: the v1.1 M1
+  fix checked that list items are dicts, but never the
+  scalar types inside them. A counts entry with "segments":
+  "abc", a log row with "segments": "abc", or an account
+  with "daily_cap": "lots" loaded with no load_error, then
+  crashed the app at startup with a raw ValueError -- and
+  because the file loaded cleanly, the M1 restore offer
+  never appeared. The payload validator now refuses
+  wrong-typed scalars with a named reason (so the restore
+  offer appears), and the int() call sites in report_rows,
+  refresh_all, cap_summary, record_count and the dry-run
+  estimate tolerate a bad value instead of crashing.
+- M2, cancelling leaves trailing recipients unaccounted
+  for: the cap stop got _skip_remaining in v1.1, the cancel
+  break did not, so cancelling (or closing) a campaign
+  mid-send left the recipients never attempted with no
+  result and no log row. The cancel break now records every
+  remaining recipient as "Cancelled -- not attempted"; the
+  close path shares it, because closing cancels first.
+- L1, dry run ignored the per-minute limit: with
+  per_minute_limit=2 and two sends already inside the
+  window, check_caps refused the next send while the dry
+  run claimed 5 of 5 segments sendable. The estimate now
+  takes the persisted per-minute window and caps the
+  sendable segments by the first N recipients' segments
+  (N = the per-minute headroom), sets cap_limited, and
+  names the rate limit in the dry-run dialog.
+- L2, restore preferred an older backups/ file over the
+  newer .bak: the docstring promised .bak first, then the
+  newest file in backups/, but the code tried the backups/
+  files first. The restore now tries .bak first, then
+  backups/ newest-first, as documented.
+- L3, the sort indicator lied after any refresh: rows
+  reverted to data order while the Name arrow stayed. The
+  sort key and direction are now remembered per tree and
+  re-applied when the rows are rebuilt.
+- L4, Twilio endpoint with a query string got
+  /Messages.json appended a second time: the suffix check
+  saw "?x=1" after /Messages.json and appended it again.
+  The check is now on the URL path only, and the query
+  string / fragment are re-attached.
+- L5, fractional caps silently truncated (100.9 -> 100, no
+  warning): validate_account, check_caps and coerce_setting
+  now refuse a fractional cap or setting with a named
+  reason. The account dialog already refused non-integer
+  strings; this is the data-file / API path.
+- L6, Theme combobox field stayed light in Dark mode:
+  the clam layout draws the readonly combobox field from
+  the style MAP, not the configured fieldbackground, and
+  the default map leaves it light grey (#dcdad5). The map
+  now points every state at the theme input colour; "Dark"
+  is white on dark in the Dark Settings screenshot.
+- L7, long load warnings truncated in the status bar with
+  no way to read them: clicking the status bar now shows
+  the full text in a dialog, and hovering shows it in a
+  themed tooltip.
+- L8, README drift: the status wording implied everything
+  except 429/408 was failed, while the code maps 5xx and
+  3xx to uncertain; the Blacklist bullet implied an
+  incoming STOP receiver that does not exist; the dry-run
+  cap-aware claim ignored the per-minute limit. All three
+  are corrected to match the code.
+- L9, the send log was never pruned: the tree showed the
+  last 2,000 rows while Reports counted them all, and the
+  data file grew without bound. The stored log is now
+  capped at the newest 2,000 rows (trimmed on load with a
+  warning, pruned as new sends arrive), and Reports says
+  so where the totals are shown.
+- L10, send_via_http read the provider response with no
+  size cap: a 5 MB body was read in full and parsed. Reads
+  are now capped at 1 MB; an over-long body is reported
+  uncertain with a named reason.
+- L11, user-facing strings still said "v1.0" while the app
+  is v1.1.0: the SMPP label, the SMPP refusal messages,
+  the About box and --help all drop the version.
+- L12, an uppercase endpoint scheme (HTTPS://...) was
+  refused though valid per RFC 3986: the scheme check is
+  now case-insensitive.
+- I1, schema_version / rotator_index accepted booleans:
+  isinstance(True, int) is True in Python. Booleans are
+  now refused by the payload validator.
+- I2, an invalid Retry-After value was echoed verbatim:
+  "Retry-After: banana" read as if it were a real delay.
+  Only a number of seconds or an HTTP-date is kept; anything
+  else is named as invalid.
+- I3, the cell tooltip window was hardcoded light in Dark
+  mode: it now uses the theme surface and text colours.
+- I4, handle_stop_message has no caller: the docstring now
+  says so honestly -- there is no inbound SMS/webhook path,
+  so STOPs are added by hand or by CSV import. The function
+  is kept as the one place an inbound receiver would hook in.
+- I5, float settings silently truncated: coerce_setting
+  now refuses a fractional int setting (see L5).
+- I6, refresh_all ran on every campaign result: a large
+  campaign was O(n^2) in refresh work. Result refreshes are
+  now coalesced to at most one per event-loop turn.
+
+Not changed in v1.2.0
+- Live Windows run, live gateway send, and a real Windows
+  screenshot are still unrun (they need a real PC -- see
+  WINDOWS-ACCEPTANCE.md). The shipped screenshot.png is a
+  headless (xvfb) capture, not a real Windows screenshot.
+- SMPP transport is still config-only, never claimed to
+  work. No SMS is ever sent by the tests (fakes/mocks only).
+- check_caps treats a per-minute limit of 0 as "no limit",
+  but the setting can never be 0 (SETTING_SPECS clamps it
+  to 1-600); that guard's else-branch is unreachable from
+  the UI, by design.
+
+Test results (working tree, 24 December 2026)
+- 239 unit tests (was 213), stdlib unittest, no network,
+  no GUI in the suite; 26 new v1.2 tests plus one updated
+  existing test (cancel now accounts for every recipient).
+  Count verified real -- 239 "def test" methods.
+- ruff 0.17.7, all checks passed (same subsets as CI).
+- GUI smoke under xvfb at 900x600, both themes: OK, with
+  new assertions for the sort indicator surviving a refresh
+  (L3), the Dark combobox field (L6), the themed tooltip
+  (I3), the status-bar click dialog (L7), coalesced refresh
+  (I6), and the wrong-typed data file starting with a named
+  load error (M1). Screenshots read back: Dark Settings
+  shows "Dark" white-on-dark; Reports and Accounts read
+  correctly in both themes.
+- tools/package_release.py --check: OK.
+- Secret scan: clean.

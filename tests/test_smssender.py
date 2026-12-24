@@ -997,7 +997,17 @@ class CampaignTests(unittest.TestCase):
         runner.cancel()
         runner._thread.join(timeout=5)
         self.assertEqual(campaign["status"], "cancelled")
-        self.assertLess(len(runner.results), 10)
+        # Cancelling stops the sends (not all 10 are accepted)
+        # but every recipient still gets a result (v1.2 M2):
+        # the ones never attempted are recorded as skipped,
+        # not left unaccounted for.
+        self.assertEqual(len(runner.results), 10)
+        statuses = [r["status"] for r in runner.results]
+        self.assertIn("skipped", statuses)
+        self.assertLess(statuses.count("accepted"), 10)
+        self.assertTrue(all("Cancelled" in r["reason"]
+                            for r in runner.results
+                            if r["status"] == "skipped"))
 
     def test_runner_sender_exception_is_uncertain_not_crash(self):
         def sender(account, to, body, sid):
@@ -1258,7 +1268,7 @@ class ReportTests(unittest.TestCase):
 
 class MiscTests(unittest.TestCase):
     def test_app_version(self):
-        self.assertEqual(ss.APP_VERSION, "1.1.0")
+        self.assertEqual(ss.APP_VERSION, "1.2.0")
         self.assertEqual(ss.SCHEMA_VERSION, 1)
 
     def test_copyright(self):
@@ -1271,7 +1281,7 @@ class MiscTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             code = ss.main(["--version"])
         self.assertEqual(code, 0)
-        self.assertIn("1.1.0", output.getvalue())
+        self.assertIn("1.2.0", output.getvalue())
 
     def test_cli_help(self):
         import contextlib
@@ -1581,6 +1591,257 @@ class V11ReportTests(unittest.TestCase):
         self.assertEqual(report["by_account"]["a1"]["queued"], 1)
         day = list(report["by_day"])[0]
         self.assertEqual(report["by_day"][day]["queued"], 1)
+
+
+class V12StoreTests(unittest.TestCase):
+    def _payload(self, **overrides):
+        payload = ss.default_data()
+        payload.update(overrides)
+        return payload
+
+    def test_wrong_typed_counts_segments_refused(self):
+        # v1.2 M1: "segments": "abc" in a counts entry used to
+        # load with no load_error and crash refresh_all.
+        payload = self._payload(counts=[{"account_id": "a", "date": "2026-12-24",
+                                         "month": "2026-12", "segments": "abc"}])
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload(payload)
+
+    def test_wrong_typed_log_segments_refused(self):
+        payload = self._payload(log=[{"phone": "+1555", "status": "accepted",
+                                      "account_id": "a", "campaign": "c",
+                                      "segments": "abc", "at": "2026-12-24 00:00:00"}])
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload(payload)
+
+    def test_wrong_typed_account_cap_refused(self):
+        account = _account(daily_cap="lots")
+        payload = self._payload(accounts=[account])
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload(payload)
+
+    def test_bool_schema_version_refused(self):
+        # v1.2 I1: isinstance(True, int) is True in Python.
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload({"schema_version": True})
+
+    def test_bool_rotator_index_refused(self):
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload({"rotator_index": True})
+
+    def test_report_rows_tolerates_bad_segments(self):
+        # v1.2 M1 defence in depth: report_rows must not crash
+        # on a bad row even when called directly.
+        log = [ss._log_row("+15551234567", "accepted", "ok",
+                           account_id="a1", campaign="C", segments="abc")]
+        report = ss.report_rows(log)
+        self.assertEqual(report["by_account"]["a1"]["segments"], 0)
+        self.assertEqual(report["by_account"]["a1"]["accepted"], 1)
+
+    def test_cap_summary_tolerates_bad_cap(self):
+        # v1.2 M1: cap_summary must not crash on a non-numeric cap.
+        account = _account(daily_cap="lots", monthly_cap="lots")
+        self.assertIsInstance(ss.cap_summary(account, [], dict(ss.DEFAULT_SETTINGS)), str)
+
+    def test_restore_prefers_bak_over_older_backup_dir(self):
+        # v1.2 L2: the docstring promises .bak first, then the
+        # newest file in backups/ -- the code did the opposite.
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "smssender_data.json")
+        newest = ss.default_data()
+        newest["lists"] = [{"id": "1", "name": "NEWEST", "contacts": [], "created": "x"}]
+        with open(path + ".bak", "w", encoding="utf-8") as fh:
+            json.dump(newest, fh)
+        os.makedirs(os.path.join(tmp, "backups"))
+        older = ss.default_data()
+        older["lists"] = [{"id": "2", "name": "OLDER", "contacts": [], "created": "x"}]
+        with open(os.path.join(tmp, "backups",
+                               "smssender-backup-2026-12-20_000000_000000.json"),
+                  "w", encoding="utf-8") as fh:
+            json.dump(older, fh)
+        store = ss.Store(path, raise_on_error=False)
+        ok, _note = store.restore_from_backup()
+        self.assertTrue(ok)
+        self.assertEqual(store.data["lists"][0]["name"], "NEWEST")
+
+    def test_log_is_capped_on_load_with_a_warning(self):
+        # v1.2 L9: the stored log must not grow without bound;
+        # the tree shows the last 2,000 rows and Reports counts
+        # them all, so past 2,000 rows the two disagreed.
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "smssender_data.json")
+        payload = ss.default_data()
+        payload["log"] = [ss._log_row(f"+1555000{i % 10:04d}", "accepted", "ok",
+                                      segments=1) for i in range(2500)]
+        with open(path, "w", encoding="utf-8") as fh:
+            json.dump(payload, fh)
+        store = ss.Store(path)
+        self.assertEqual(len(store.data["log"]), ss.LOG_MAX_ROWS)
+        self.assertIn("trimmed", store.load_warning)
+
+    def test_log_cap_constant_matches_tree_window(self):
+        self.assertEqual(ss.LOG_MAX_ROWS, 2000)
+
+
+class V12RunnerTests(unittest.TestCase):
+    def test_cancel_accounts_every_remaining_recipient(self):
+        # v1.2 M2: the cap stop got _skip_remaining in v1.1;
+        # the cancel break did not, so the trailing recipients
+        # had no result and no log row.
+        contacts = [{"phone": f"+1555000000{i}"} for i in range(5)]
+
+        def sender(account, to, body, sid):
+            time.sleep(0.2)
+            return {"status": "accepted", "provider_message_id": "SM1",
+                    "reason": "ok", "account_id": account["id"],
+                    "to": to, "segments": 1}
+
+        campaign = ss.new_campaign("T", "l", "t")
+        runner = ss.CampaignRunner(campaign, contacts, "Hi", [_account()],
+                                   [], dict(ss.DEFAULT_SETTINGS), [], sender)
+        runner.start()
+        time.sleep(0.25)
+        runner.cancel()
+        runner._thread.join(timeout=10)
+        self.assertFalse(runner._thread.is_alive())
+        self.assertEqual(len(runner.results), 5)
+        self.assertEqual(campaign["status"], "cancelled")
+        trailing = runner.results[2:]
+        self.assertTrue(all(r["status"] == "skipped" for r in trailing))
+        self.assertTrue(all("Cancelled" in r["reason"] for r in trailing))
+
+
+class V12CapsTests(unittest.TestCase):
+    def setUp(self):
+        self.settings = dict(ss.DEFAULT_SETTINGS)
+        self.day = __import__("datetime").date(2026, 12, 24)
+
+    def test_fractional_daily_cap_refused(self):
+        # v1.2 L5: 100.9 was silently truncated to 100.
+        problems = ss.validate_account(_account(daily_cap=100.9))
+        self.assertTrue(any("whole number" in p for p in problems))
+
+    def test_fractional_monthly_cap_refused(self):
+        problems = ss.validate_account(_account(monthly_cap=100.9))
+        self.assertTrue(any("whole number" in p for p in problems))
+
+    def test_fractional_cap_is_named_refusal_in_check_caps(self):
+        ok, reason = ss.check_caps(_account(daily_cap=100.9), [], self.settings,
+                                   day=self.day)
+        self.assertFalse(ok)
+        self.assertIn("whole number", reason)
+
+    def test_fractional_setting_is_invalid(self):
+        # v1.2 I5: coerce_setting truncated 100.9 to 100 silently.
+        coerced, valid, _clamped = ss.coerce_setting("global_daily_cap", 100.9)
+        self.assertFalse(valid)
+        self.assertEqual(coerced, ss.DEFAULT_SETTINGS["global_daily_cap"])
+
+    def test_dry_run_counts_per_minute_headroom(self):
+        # v1.2 L1: with per_minute_limit=2 and two sends already
+        # inside the window, the dry run must say 0 sendable,
+        # not 5 -- check_caps refuses the very next send.
+        contacts = [{"phone": f"+1555000000{i}"} for i in range(5)]
+        settings = dict(ss.DEFAULT_SETTINGS)
+        settings["per_minute_limit"] = 2
+        now = time.time()
+        estimate = ss.dry_run_estimate(contacts, "Hi", [], accounts=[_account()],
+                                       counts=[], settings=settings, day=self.day,
+                                       recent_timestamps=[now - 10, now - 20])
+        self.assertEqual(estimate["sendable_within_caps"], 0)
+        self.assertTrue(estimate["cap_limited"])
+        self.assertTrue(estimate["rate_limited"])
+
+    def test_dry_run_partial_per_minute_headroom(self):
+        contacts = [{"phone": f"+1555000000{i}"} for i in range(5)]
+        settings = dict(ss.DEFAULT_SETTINGS)
+        settings["per_minute_limit"] = 2
+        now = time.time()
+        estimate = ss.dry_run_estimate(contacts, "Hi", [], accounts=[_account()],
+                                       counts=[], settings=settings, day=self.day,
+                                       recent_timestamps=[now - 10])
+        self.assertEqual(estimate["sendable_within_caps"], 1)
+        self.assertTrue(estimate["cap_limited"])
+        self.assertTrue(estimate["rate_limited"])
+
+    def test_dry_run_without_recent_timestamps_is_unchanged(self):
+        contacts = [{"phone": f"+1555000000{i}"} for i in range(5)]
+        estimate = ss.dry_run_estimate(contacts, "Hi", [], accounts=[_account()],
+                                       counts=[], settings=self.settings, day=self.day)
+        self.assertEqual(estimate["sendable_within_caps"], 5)
+        self.assertFalse(estimate["cap_limited"])
+        self.assertFalse(estimate.get("rate_limited", False))
+
+    def test_uppercase_scheme_endpoint_is_valid(self):
+        # v1.2 L12: URI schemes are case-insensitive (RFC 3986).
+        self.assertEqual(
+            ss.validate_account(_account(endpoint="HTTPS://api.example.com/x")), [])
+
+
+class V12GatewayTests(unittest.TestCase):
+    def test_twilio_query_string_endpoint_not_doubled(self):
+        # v1.2 L4: the suffix check saw "?x=1" after
+        # /Messages.json and appended it a second time.
+        account = _account(endpoint="https://api.example.com/Messages.json?x=1")
+        url, _h, _p = ss.build_payload(account, "+15551234567", "Hi")
+        self.assertEqual(url, "https://api.example.com/Messages.json?x=1")
+        self.assertEqual(url.count("/Messages.json"), 1)
+
+    def test_twilio_fragment_endpoint_not_doubled(self):
+        account = _account(endpoint="https://api.example.com/Messages.json#frag")
+        url, _h, _p = ss.build_payload(account, "+15551234567", "Hi")
+        self.assertEqual(url.count("/Messages.json"), 1)
+
+    def test_oversized_response_is_uncertain(self):
+        # v1.2 L10: send_via_http read the whole body with no
+        # size cap; a 5 MB body was read in full and parsed.
+        class _BigBody:
+            status = 200
+
+            def read(self, size=-1):
+                return b"x" * (5 * 1024 * 1024)
+
+            def getcode(self):
+                return 200
+
+        result = ss.send_via_http(_account(), "+15551234567", "Hi",
+                                  urlopen=lambda req, timeout=15: _BigBody())
+        self.assertEqual(result["status"], "uncertain")
+        self.assertIn("too large", result["reason"])
+
+    def test_invalid_retry_after_is_not_echoed_as_valid(self):
+        # v1.2 I2: Retry-After: banana was echoed verbatim as
+        # if it were a real delay.
+        _status, _mid, reason = ss.parse_provider_response(
+            "twilio", 429, "{}", retry_after="banana")
+        self.assertNotIn("(Retry-After: banana)", reason)
+        self.assertIn("not a valid", reason)
+
+    def test_numeric_retry_after_is_kept(self):
+        _status, _mid, reason = ss.parse_provider_response(
+            "twilio", 429, "{}", retry_after="120")
+        self.assertIn("(Retry-After: 120)", reason)
+
+    def test_http_date_retry_after_is_kept(self):
+        _status, _mid, reason = ss.parse_provider_response(
+            "twilio", 429, "{}", retry_after="Wed, 21 Oct 2015 07:28:00 GMT")
+        self.assertIn("Wed, 21 Oct 2015 07:28:00 GMT", reason)
+
+    def test_no_v10_in_user_facing_strings(self):
+        # v1.2 L11: user-facing strings still said "v1.0" while
+        # the app is v1.2.0.
+        self.assertNotIn("v1.0", ss.PROVIDER_LABELS["smpp"])
+        with self.assertRaises(ValueError) as ctx:
+            ss.build_payload(ss.new_account(name="S", provider_type="smpp"),
+                             "+15551234567", "Hi")
+        self.assertNotIn("v1.0", str(ctx.exception))
+        result = ss.send_via_http(ss.new_account(name="S", provider_type="smpp"),
+                                  "+15551234567", "Hi")
+        self.assertNotIn("v1.0", result["reason"])
+        output = io.StringIO()
+        with mock.patch.object(sys, "stdout", output):
+            self.assertEqual(ss.main(["--help"]), 0)
+        self.assertNotIn("v1.0", output.getvalue())
 
 
 if __name__ == "__main__":

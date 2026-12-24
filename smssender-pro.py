@@ -80,7 +80,7 @@ APP_NAME = "SMSSender Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.1.0"
+APP_VERSION = "1.2.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "smssender_data.json")
@@ -151,7 +151,7 @@ PROVIDER_LABELS = {
     "vonage": "Vonage / Nexmo (HTTP)",
     "generic_json": "Generic HTTP (JSON)",
     "generic_form": "Generic HTTP (form)",
-    "smpp": "SMPP (not implemented in v1.0)",
+    "smpp": "SMPP (not implemented)",
 }
 
 # Provider caps, per calendar day, as documented in
@@ -167,6 +167,42 @@ PROVIDER_DEFAULT_CAPS = {
     "generic_form": 0,
     "smpp": 0,
 }
+
+
+# The send log is capped at the newest LOG_MAX_ROWS rows
+# (v1.2 L9): the log tree renders the last 2,000 rows, and
+# Reports counts them all, so past 2,000 rows the two
+# disagreed while the data file grew without bound.
+LOG_MAX_ROWS = 2000
+
+
+def _safe_int(value, default=0):
+    """int() that never raises: a wrong-typed value (v1.2 M1)
+    reads as `default` instead of crashing the caller. The
+    load validator refuses such values with a named reason;
+    this is defence in depth for direct callers."""
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def _is_whole_number(value):
+    """True for ints and integral floats; False for bools,
+    strings, and fractional floats (v1.2 I1/L5)."""
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, int):
+        return True
+    if isinstance(value, float):
+        return value.is_integer()
+    return False
+
+
+def _is_fractional(value):
+    """True when a numeric value has a fractional part -- a
+    cap or setting of 100.9 (v1.2 L5/I5)."""
+    return isinstance(value, float) and not value.is_integer()
 
 
 def coerce_setting(key, value):
@@ -200,6 +236,11 @@ def coerce_setting(key, value):
     if kind == "int":
         if isinstance(value, bool):
             return default, False, False
+        # A fractional number used to be silently truncated
+        # (100.9 -> 100, valid, not clamped -- v1.2 I5). Refuse
+        # it instead: the caller names the invalid field.
+        if _is_fractional(value):
+            return default, False, False
         try:
             number = int(value)
         except (TypeError, ValueError):
@@ -215,6 +256,12 @@ def validate_data_payload(raw):
     Raises ValueError with a human reason when it does not."""
     if not isinstance(raw, dict):
         raise ValueError("data file is not a JSON object")
+    # isinstance(True, int) is True in Python, so a boolean
+    # used to pass as a whole number (v1.2 I1).
+    if "schema_version" in raw and isinstance(raw["schema_version"], bool):
+        raise ValueError("'schema_version' must be a whole number, not true/false")
+    if "rotator_index" in raw and isinstance(raw["rotator_index"], bool):
+        raise ValueError("'rotator_index' must be a whole number, not true/false")
     if "schema_version" in raw and not isinstance(raw["schema_version"], int):
         raise ValueError("'schema_version' must be a whole number")
     if isinstance(raw.get("schema_version"), int) \
@@ -257,6 +304,31 @@ def validate_data_payload(raw):
                 raise ValueError("'recent_sends' must contain only numbers")
     if "rotator_index" in raw and not isinstance(raw["rotator_index"], int):
         raise ValueError("'rotator_index' must be a whole number")
+    # Scalar types inside the items (v1.2 M1): the shape check
+    # above only proves each item is a dict. A counts entry
+    # with "segments": "abc", a log row with "segments":
+    # "abc", or an account with "daily_cap": "lots" all passed
+    # validation, then crashed refresh_all with a raw
+    # ValueError -- and because the file loaded cleanly, the
+    # v1.1 M1 restore offer never appeared. Refuse them here
+    # with a named reason instead.
+    for entry in raw.get("counts", []) or []:
+        if not _is_whole_number(entry.get("segments", 0)):
+            raise ValueError(
+                f"counts entry for account {entry.get('account_id', '')!r} "
+                f"has 'segments' that is not a whole number: "
+                f"{entry.get('segments')!r}")
+    for row in raw.get("log", []) or []:
+        if not _is_whole_number(row.get("segments", 0)):
+            raise ValueError(
+                f"log row for {row.get('phone', '')!r} has 'segments' "
+                f"that is not a whole number: {row.get('segments')!r}")
+    for account in raw.get("accounts", []) or []:
+        for key in ("daily_cap", "monthly_cap"):
+            if key in account and not _is_whole_number(account[key]):
+                raise ValueError(
+                    f"account '{account.get('name', '')}' has '{key}' "
+                    f"that is not a whole number: {account[key]!r}")
     return True
 
 
@@ -577,7 +649,9 @@ def validate_account(account):
         return problems
     if not account.get("endpoint", "").strip():
         problems.append("Endpoint URL is empty.")
-    elif not re.match(r"^https?://", account["endpoint"].strip()):
+    elif not re.match(r"^https?://", account["endpoint"].strip(), re.IGNORECASE):
+        # URI schemes are case-insensitive (RFC 3986, v1.2
+        # L12): a pasted HTTPS:// URL is valid.
         problems.append("Endpoint URL must start with http:// or https://.")
     # An API key is required only where the provider needs one.
     # Generic JSON/form providers may be IP-whitelisted or
@@ -603,14 +677,22 @@ def validate_account(account):
     except (TypeError, ValueError):
         problems.append("Daily cap is not a number.")
     else:
-        if daily < 0:
+        # A fractional cap used to be silently truncated
+        # (100.9 -> 100, v1.2 L5). Refuse it with a named
+        # reason instead; the dialog already refuses non-integer
+        # strings, this is the data-file / API path.
+        if _is_fractional(account.get("daily_cap", 0)):
+            problems.append("Daily cap must be a whole number.")
+        elif daily < 0:
             problems.append("Daily cap cannot be negative.")
     try:
         monthly = int(account.get("monthly_cap", 0))
     except (TypeError, ValueError):
         problems.append("Monthly cap is not a number.")
     else:
-        if monthly < 0:
+        if _is_fractional(account.get("monthly_cap", 0)):
+            problems.append("Monthly cap must be a whole number.")
+        elif monthly < 0:
             problems.append("Monthly cap cannot be negative.")
     return problems
 
@@ -625,7 +707,7 @@ def build_payload(account, to_number, body, sender_id=""):
     ptype = account.get("provider_type")
     if ptype == "smpp":
         raise ValueError(
-            "SMPP transport is not implemented in v1.0 -- "
+            "SMPP transport is not implemented -- "
             "use an HTTP gateway account to send.")
     sender = sender_id or account.get("sender_id", "") or ""
     endpoint = (account.get("endpoint") or "").strip()
@@ -633,9 +715,17 @@ def build_payload(account, to_number, body, sender_id=""):
         raise ValueError("Account has no endpoint URL.")
     if ptype == "twilio":
         # An endpoint that already ends in /Messages.json must
-        # not get it appended a second time (v1.1 L2).
+        # not get it appended a second time (v1.1 L2). The
+        # check is on the path only: a query string or fragment
+        # after /Messages.json used to hide the suffix and the
+        # suffix was appended again (v1.2 L4).
         base = endpoint.rstrip("/")
-        url = base if base.endswith("/Messages.json") else base + "/Messages.json"
+        parts = urllib.parse.urlsplit(base)
+        path = parts.path.rstrip("/")
+        if not path.endswith("/Messages.json"):
+            path += "/Messages.json"
+        url = urllib.parse.urlunsplit(
+            (parts.scheme, parts.netloc, path, parts.query, parts.fragment))
         auth = base64.b64encode(
             f"{account.get('api_key', '')}:{account.get('api_secret', '')}".encode()
         ).decode("ascii")
@@ -699,6 +789,31 @@ def _error_detail(parsed):
     return ""
 
 
+def _retry_after_text(retry_after):
+    """Render a Retry-After value honestly (v1.2 I2): a number
+    of seconds or an HTTP-date is kept; anything else (e.g.
+    "banana") is named as invalid instead of being echoed as
+    if it were a real delay."""
+    if retry_after is None:
+        return ""
+    value = str(retry_after).strip()
+    if not value:
+        return ""
+    try:
+        seconds = int(value)
+        if seconds >= 0:
+            return f" (Retry-After: {value})"
+    except ValueError:
+        pass
+    try:
+        import email.utils
+        if email.utils.parsedate_to_datetime(value) is not None:
+            return f" (Retry-After: {value})"
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return f" (Retry-After value {value!r} is not a valid delay, ignored)"
+
+
 def parse_provider_response(provider_type, status_code, body_text,
                             retry_after=None):
     """Map an HTTP response to an honest delivery status.
@@ -751,8 +866,7 @@ def parse_provider_response(provider_type, status_code, body_text,
         # (v1.1 L1). Nothing was confirmed sent or refused.
         reason = (f"Gateway asked us to slow down (HTTP {status_code}) -- "
                   "retryable, delivery uncertain, not retried automatically")
-        if retry_after:
-            reason += f" (Retry-After: {retry_after})"
+        reason += _retry_after_text(retry_after)
         detail = _error_detail(parsed)
         if detail:
             reason += f": {detail}"
@@ -771,6 +885,27 @@ def parse_provider_response(provider_type, status_code, body_text,
     return "uncertain", message_id, reason
 
 
+# Provider responses are read with a size cap (v1.2 L10):
+# a buggy or hostile gateway returning a very large body
+# used to be read in full on every send, growing memory
+# without limit.
+MAX_RESPONSE_BYTES = 1024 * 1024  # 1 MB
+
+
+def _read_capped(response, limit=MAX_RESPONSE_BYTES):
+    """Read at most `limit` bytes from a response. Returns
+    (body_text, too_large). A response whose read() takes no
+    size argument falls back to an uncapped read."""
+    try:
+        raw = response.read(limit + 1)
+    except TypeError:
+        raw = response.read()
+    if isinstance(raw, bytes) and len(raw) > limit:
+        return "", True
+    return (raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw),
+            False)
+
+
 def send_via_http(account, to_number, body, sender_id="", timeout=15,
                   urlopen=None):
     """Send one SMS through an HTTP gateway account.
@@ -783,7 +918,7 @@ def send_via_http(account, to_number, body, sender_id="", timeout=15,
     _encoding, _units, segments, _limit = count_segments(body)
     if account.get("provider_type") == "smpp":
         return {"status": "failed", "provider_message_id": None,
-                "reason": "SMPP transport is not implemented in v1.0 -- "
+                "reason": "SMPP transport is not implemented -- "
                           "use an HTTP gateway account to send.",
                 "account_id": account.get("id"), "to": to_number,
                 "segments": segments}
@@ -795,14 +930,24 @@ def send_via_http(account, to_number, body, sender_id="", timeout=15,
         status_code = getattr(response, "status", None)
         if status_code is None:
             status_code = response.getcode()
-        raw = response.read()
-        body_text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        body_text, too_large = _read_capped(response)
+        if too_large:
+            return {"status": "uncertain", "provider_message_id": None,
+                    "reason": "Provider response too large (over 1 MB) -- "
+                              "delivery uncertain, not retried.",
+                    "account_id": account.get("id"), "to": to_number,
+                    "segments": segments}
     except urllib.error.HTTPError as exc:
         try:
-            raw = exc.read()
-            body_text = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+            body_text, too_large = _read_capped(exc)
         except Exception:
-            body_text = ""
+            body_text, too_large = "", False
+        if too_large:
+            return {"status": "uncertain", "provider_message_id": None,
+                    "reason": "Provider response too large (over 1 MB) -- "
+                              "delivery uncertain, not retried.",
+                    "account_id": account.get("id"), "to": to_number,
+                    "segments": segments}
         retry_after = None
         try:
             headers = getattr(exc, "headers", None)
@@ -890,11 +1035,17 @@ def check_caps(account, counts, settings, segments=1, now=None,
     except (TypeError, ValueError):
         return False, (f"daily_cap: account '{account.get('name')}' "
                        "has a daily cap that is not a number")
+    if _is_fractional(account.get("daily_cap") or 0):
+        return False, (f"daily_cap: account '{account.get('name')}' "
+                       "has a daily cap that is not a whole number")
     try:
         monthly = int(account.get("monthly_cap") or 0)
     except (TypeError, ValueError):
         return False, (f"monthly_cap: account '{account.get('name')}' "
                        "has a monthly cap that is not a number")
+    if _is_fractional(account.get("monthly_cap") or 0):
+        return False, (f"monthly_cap: account '{account.get('name')}' "
+                       "has a monthly cap that is not a whole number")
     if daily > 0 and count_for(counts, account.get("id"), "daily",
                                today_str(day)) + segments > daily:
         return False, (f"daily_cap: account '{account.get('name')}' "
@@ -931,7 +1082,7 @@ def record_count(counts, account_id, segments, day=None):
     for entry in counts:
         if entry.get("account_id") == account_id \
                 and entry.get("date") == today_str(day):
-            entry["segments"] = int(entry.get("segments", 0)) + segments
+            entry["segments"] = _safe_int(entry.get("segments", 0)) + segments
             entry["month"] = month_str(day)
             return entry
     entry = {"account_id": account_id, "date": today_str(day),
@@ -944,8 +1095,8 @@ def cap_summary(account, counts, settings, day=None):
     """Human cap line for the UI, short enough to fit its
     column, e.g. '0/100, 0/1000' (daily, monthly)."""
     day = day or date.today()
-    daily = int(account.get("daily_cap") or 0)
-    monthly = int(account.get("monthly_cap") or 0)
+    daily = _safe_int(account.get("daily_cap") or 0)
+    monthly = _safe_int(account.get("monthly_cap") or 0)
     used_daily = count_for(counts, account.get("id"), "daily", today_str(day))
     used_monthly = count_for(counts, account.get("id"), "monthly", month_str(day))
     daily_txt = f"{used_daily}/{daily}" if daily else f"{used_daily}/-"
@@ -1200,7 +1351,13 @@ def add_suppression(blacklist, phone, reason="manual"):
 
 def handle_stop_message(blacklist, phone):
     """An incoming STOP marker suppresses that number. Returns
-    (entry_or_None, outcome)."""
+    (entry_or_None, outcome).
+
+    Note (v1.2 I4): nothing in the app calls this today --
+    there is no inbound SMS or webhook path, so STOPs are
+    added by hand or by CSV import. The function is kept as
+    the one place an inbound receiver would hook in, not as
+    a claim that one exists."""
     return add_suppression(blacklist, phone, reason="STOP opt-out")
 
 
@@ -1233,7 +1390,8 @@ def build_campaign_recipients(contacts, blacklist):
 
 
 def dry_run_estimate(contacts, template_text, blacklist,
-                     accounts=None, counts=None, settings=None, day=None):
+                     accounts=None, counts=None, settings=None, day=None,
+                     recent_timestamps=None):
     """Preview a campaign before anything is sent. Returns a
     dict with recipient counts, segment totals and a per-
     recipient preview (rendered text + segments).
@@ -1243,7 +1401,10 @@ def dry_run_estimate(contacts, template_text, blacklist,
     many segments the caps actually allow right now, and
     "cap_limited" says whether the caps bind before the list
     runs out. Without them the estimate is the raw count only,
-    and cap_limited is False.
+    and cap_limited is False. When recent_timestamps is given
+    too, the per-minute limit counts as well (v1.2 L1): the
+    estimate used to ignore it, so it could claim 5 segments
+    sendable when the per-minute window was already full.
     """
     sendable, suppressed = build_campaign_recipients(contacts, blacklist)
     previews = []
@@ -1257,6 +1418,8 @@ def dry_run_estimate(contacts, template_text, blacklist,
                          "missing_fields": missing})
     sendable_within_caps = total_segments
     cap_limited = False
+    rate_limited = False
+    rate_limit_note = ""
     if accounts is not None and counts is not None and settings is not None:
         day = day or date.today()
         headroom = None
@@ -1267,8 +1430,8 @@ def dry_run_estimate(contacts, template_text, blacklist,
                 continue
             if validate_account(account):
                 continue
-            daily = int(account.get("daily_cap") or 0)
-            monthly = int(account.get("monthly_cap") or 0)
+            daily = _safe_int(account.get("daily_cap") or 0)
+            monthly = _safe_int(account.get("monthly_cap") or 0)
             room = None
             if daily > 0:
                 room = daily - count_for(counts, account.get("id"),
@@ -1279,7 +1442,7 @@ def dry_run_estimate(contacts, template_text, blacklist,
                 room = monthly_room if room is None else min(room, monthly_room)
             if room is not None:
                 headroom = room if headroom is None else headroom + room
-        global_cap = int(settings.get("global_daily_cap") or 0)
+        global_cap = _safe_int(settings.get("global_daily_cap") or 0)
         if global_cap > 0:
             global_room = global_cap - global_count_for(
                 counts, "daily", today_str(day))
@@ -1287,6 +1450,25 @@ def dry_run_estimate(contacts, template_text, blacklist,
         if headroom is not None:
             sendable_within_caps = max(0, min(total_segments, headroom))
             cap_limited = sendable_within_caps < total_segments
+        # The per-minute limit binds on sends started, not
+        # segments: only `headroom_sends` more recipients can
+        # start in the next minute, so the segments sendable
+        # now are the first that many previews' segments.
+        per_minute = _safe_int(settings.get("per_minute_limit") or 0)
+        if per_minute > 0 and recent_timestamps is not None:
+            now_ts = time.time()
+            recent = [t for t in recent_timestamps if now_ts - t < 60]
+            headroom_sends = max(0, per_minute - len(recent))
+            allowed = sum(p["segments"] for p in previews[:headroom_sends])
+            if allowed < sendable_within_caps:
+                sendable_within_caps = allowed
+                cap_limited = True
+            if headroom_sends < len(sendable):
+                rate_limited = True
+                rate_limit_note = (
+                    f"Per-minute limit: {per_minute} sends per minute, "
+                    f"{len(recent)} already sent in the last minute -- "
+                    f"only {headroom_sends} more recipient(s) can start now.")
     return {
         "recipients": len(sendable),
         "suppressed": len(suppressed),
@@ -1294,6 +1476,8 @@ def dry_run_estimate(contacts, template_text, blacklist,
         "previews": previews,
         "sendable_within_caps": sendable_within_caps,
         "cap_limited": cap_limited,
+        "rate_limited": rate_limited,
+        "rate_limit_note": rate_limit_note,
     }
 
 
@@ -1393,9 +1577,20 @@ class CampaignRunner:
                 self.on_result(result)
         for index, contact in enumerate(sendable):
             if self._stop.is_set():
+                # Cancelling used to break with no record of the
+                # recipients never attempted (v1.2 M2): the cap
+                # stop got _skip_remaining in v1.1, the cancel
+                # break did not. Same treatment here, and the
+                # close path shares it -- _on_close cancels, so
+                # the runner records the rest when it next
+                # iterates (or when the in-flight send returns).
+                self._skip_remaining(
+                    sendable[index:], "Cancelled -- not attempted")
                 break
             self._pause.wait()
             if self._stop.is_set():
+                self._skip_remaining(
+                    sendable[index:], "Cancelled -- not attempted")
                 break
             # Suppression is re-checked for EVERY recipient
             # immediately before its send (v1.1 M2): a STOP /
@@ -1527,12 +1722,18 @@ class Store:
         backup_dir = os.path.join(os.path.dirname(os.path.abspath(self.path)),
                                   "backups")
         if os.path.isdir(backup_dir):
-            for name in sorted(os.listdir(backup_dir)):
-                if name.startswith("smssender-backup-"):
-                    candidates.append(os.path.join(backup_dir, name))
+            # Newest first: the docstring promises .bak, then
+            # the newest file in backups/ -- the old code built
+            # the list oldest-first and iterated it reversed,
+            # so an older backups/ file beat the newer .bak
+            # (v1.2 L2).
+            for name in sorted((n for n in os.listdir(backup_dir)
+                                if n.startswith("smssender-backup-")),
+                               reverse=True):
+                candidates.append(os.path.join(backup_dir, name))
         if not candidates:
             return False, "No backup was found to restore from."
-        for candidate in reversed(candidates):
+        for candidate in candidates:
             try:
                 with open(candidate, encoding="utf-8") as fh:
                     raw = json.load(fh)
@@ -1623,6 +1824,16 @@ class Store:
         now = time.time()
         data["recent_sends"] = [t for t in data.get("recent_sends", [])
                                 if now - float(t) < 3600]
+        # Cap the stored send log (v1.2 L9): the tree renders
+        # the last 2,000 rows and Reports counts them all, so
+        # an unbounded log made the two disagree while the
+        # data file grew without bound.
+        if len(data.get("log", [])) > LOG_MAX_ROWS:
+            removed = len(data["log"]) - LOG_MAX_ROWS
+            data["log"] = data["log"][-LOG_MAX_ROWS:]
+            warnings.append(
+                f"send log trimmed to the newest {LOG_MAX_ROWS} rows "
+                f"({removed} older rows removed)")
         self.load_warning = "; ".join(warnings)
         self.data = data
         return self.data
@@ -1679,21 +1890,21 @@ def report_rows(log, campaigns=None):
                                 "segments": 0})
         by_day[day][row.get("status", "uncertain")] = \
             by_day[day].get(row.get("status", "uncertain"), 0) + 1
-        by_day[day]["segments"] += int(row.get("segments", 0) or 0)
+        by_day[day]["segments"] += _safe_int(row.get("segments", 0) or 0)
         account = row.get("account_id") or "(none)"
         by_account.setdefault(account, {"accepted": 0, "failed": 0,
                                         "uncertain": 0, "skipped": 0,
                                         "queued": 0, "segments": 0})
         by_account[account][row.get("status", "uncertain")] = \
             by_account[account].get(row.get("status", "uncertain"), 0) + 1
-        by_account[account]["segments"] += int(row.get("segments", 0) or 0)
+        by_account[account]["segments"] += _safe_int(row.get("segments", 0) or 0)
         campaign = row.get("campaign") or "(none)"
         by_campaign.setdefault(campaign, {"accepted": 0, "failed": 0,
                                           "uncertain": 0, "skipped": 0,
                                           "queued": 0, "segments": 0})
         by_campaign[campaign][row.get("status", "uncertain")] = \
             by_campaign[campaign].get(row.get("status", "uncertain"), 0) + 1
-        by_campaign[campaign]["segments"] += int(row.get("segments", 0) or 0)
+        by_campaign[campaign]["segments"] += _safe_int(row.get("segments", 0) or 0)
     return {"by_day": by_day, "by_account": by_account,
             "by_campaign": by_campaign}
 
@@ -1724,6 +1935,16 @@ def _log_row(phone, status, reason, account_id=None, campaign="",
         "account_id": account_id, "campaign": campaign,
         "segments": segments, "provider_message_id": provider_message_id,
     }
+
+
+def prune_log(log):
+    """Keep only the newest LOG_MAX_ROWS rows, in place.
+    Returns how many rows were removed (v1.2 L9)."""
+    if len(log) > LOG_MAX_ROWS:
+        removed = len(log) - LOG_MAX_ROWS
+        del log[:-LOG_MAX_ROWS]
+        return removed
+    return 0
 
 # ------------------------------------------------------------------
 # GUI
@@ -1830,6 +2051,18 @@ class App(_TkBase):
                         foreground=theme["input_text"])
         style.configure("TCombobox", fieldbackground=theme["input_bg"],
                         foreground=theme["input_text"])
+        # The clam layout draws the readonly combobox field
+        # from the style MAP, not the configured fieldbackground:
+        # the default map leaves the readonly field light grey
+        # (#dcdad5) in Dark mode, so "Dark" was barely readable
+        # (v1.2 L6). Map every state to the theme input colour.
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", theme["input_bg"]),
+                                   ("!readonly", theme["input_bg"])],
+                  foreground=[("readonly", theme["input_text"]),
+                              ("!readonly", theme["input_text"])],
+                  selectbackground=[("readonly", theme["surface_muted"])],
+                  selectforeground=[("readonly", theme["input_text"])])
         style.configure("TCheckbutton", background=theme["bg"],
                         foreground=theme["text"])
         style.map("TCheckbutton",
@@ -1920,9 +2153,18 @@ class App(_TkBase):
     def _sort_tree(self, tree, key):
         """Stable sort: numeric when every present value parses
         as a number (a trailing % is stripped); blanks and '-'
-        always last in either direction."""
-        rows = [(tree.set(item, key), item) for item in tree.get_children("")]
+        always last in either direction. The sort is recorded
+        on the tree so a refresh rebuilds the rows in the same
+        order instead of silently unsorting them while the
+        arrow stays (v1.2 L3)."""
         reverse = tree.heading(key)["text"].endswith("\u25b2")
+        tree._sort_key = key
+        tree._sort_reverse = reverse
+        self._apply_tree_sort(tree, key, reverse)
+
+    @staticmethod
+    def _apply_tree_sort(tree, key, reverse):
+        rows = [(tree.set(item, key), item) for item in tree.get_children("")]
         blanks = [r for r in rows if r[0] in ("", "-")]
         values = [r for r in rows if r[0] not in ("", "-")]
 
@@ -1972,8 +2214,12 @@ class App(_TkBase):
             win = tk.Toplevel(tree)
             win.wm_overrideredirect(True)
             win.wm_geometry(f"+{x}+{y}")
-            label = tk.Label(win, text=value, background="#ffffe0",
-                             foreground="#1f2328", relief="solid",
+            # The tooltip window used to be hardcoded light
+            # (#ffffe0) in Dark mode (v1.2 I3): theme it like
+            # the rest of the UI.
+            theme = THEMES.get(self._theme, THEMES["Light"])
+            label = tk.Label(win, text=value, background=theme["surface"],
+                             foreground=theme["text"], relief="solid",
                              borderwidth=1, wraplength=400, justify="left")
             label.pack()
             tip["win"] = win
@@ -2043,12 +2289,61 @@ class App(_TkBase):
         self.status_label = ttk.Label(self, text="Ready.", anchor="w",
                                       style="Status.TLabel")
         self.status_label.pack(fill="x", padx=6, pady=(0, 4))
+        # Long load warnings are truncated in the one-line
+        # status bar with no way to read them (v1.2 L7): a
+        # click shows the full text in a dialog, hovering shows
+        # it in a tooltip.
+        self.status_label.bind("<Button-1>",
+                               lambda _e: self._show_status_details())
+        self._bind_status_tooltip()
         self.bind("<Control-t>", lambda _e: self._toggle_theme())
         self.bind("<Control-T>", lambda _e: self._toggle_theme())
         self.bind("<F5>", lambda _e: self.refresh_all())
 
     def _set_status(self, text):
+        # Keep the full text (v1.2 L7): the label shows one
+        # truncated line, the dialog/tooltip show all of it.
+        self._status_text = text
         self.status_label.configure(text=text)
+
+    def _show_status_details(self):
+        """Show the full status text in a dialog (v1.2 L7)."""
+        text = getattr(self, "_status_text", "") or self.status_label.cget("text")
+        messagebox.showinfo("Status", text)
+
+    def _bind_status_tooltip(self):
+        """Hovering the status bar shows the full status text
+        in a themed tooltip (v1.2 L7)."""
+        tip = {"win": None}
+
+        def _hide():
+            if tip["win"] is not None:
+                try:
+                    tip["win"].destroy()
+                except Exception:
+                    pass
+                tip["win"] = None
+
+        def _show(event):
+            text = getattr(self, "_status_text", "") or ""
+            if not text:
+                return
+            if cell_text_fits(text, self.status_label.winfo_width() or 900):
+                return
+            _hide()
+            theme = THEMES.get(self._theme, THEMES["Light"])
+            win = tk.Toplevel(self.status_label)
+            win.wm_overrideredirect(True)
+            win.wm_geometry(f"+{event.x_root + 12}+{event.y_root - 40}")
+            label = tk.Label(win, text=text, background=theme["surface"],
+                             foreground=theme["text"], relief="solid",
+                             borderwidth=1, wraplength=700, justify="left")
+            label.pack()
+            tip["win"] = win
+
+        self.status_label.bind("<Enter>", _show, add="+")
+        self.status_label.bind("<Leave>", lambda _e: _hide(), add="+")
+        self._status_tip = tip
 
     def _toolbar(self, parent, buttons):
         bar = ttk.Frame(parent)
@@ -2190,7 +2485,7 @@ class App(_TkBase):
             row=row, column=1, sticky="w", padx=6, pady=3)
         row += 1
         ttk.Label(dialog,
-                  text="SMPP accounts store config only in v1.0 -- "
+                  text="SMPP accounts store config only -- "
                        "they refuse to send.",
                   wraplength=480, justify="left").grid(
             row=row, column=0, columnspan=2, sticky="w", padx=6, pady=6)
@@ -2640,7 +2935,11 @@ class App(_TkBase):
             lst.get("contacts", []), template.get("text", ""),
             self.store.data["blacklist"],
             accounts=self.store.data["accounts"],
-            counts=self.store.data["counts"], settings=self.settings)
+            counts=self.store.data["counts"], settings=self.settings,
+            # The per-minute window is the store's persisted
+            # list (v1.2 L1): without it the dry run ignored
+            # the per-minute limit entirely.
+            recent_timestamps=self.store.data["recent_sends"])
 
     def _dry_run_campaign(self):
         campaign = self._selected_campaign()
@@ -2657,6 +2956,8 @@ class App(_TkBase):
             cap_note = (f"\nCaps allow only "
                         f"{estimate['sendable_within_caps']} of "
                         f"{estimate['total_segments']} segments right now.")
+        if estimate.get("rate_limit_note"):
+            cap_note += f"\n{estimate['rate_limit_note']}"
         messagebox.showinfo(
             "Dry run -- nothing sent",
             f"Campaign '{campaign.get('name')}'\n"
@@ -2690,7 +2991,7 @@ class App(_TkBase):
             messagebox.showwarning(
                 "No HTTP account",
                 "Add and enable an HTTP gateway account first. "
-                "SMPP accounts cannot send in v1.0.")
+                "SMPP accounts cannot send.")
             return
         if self._runner is not None and self._runner._thread is not None \
                 and self._runner._thread.is_alive():
@@ -2756,14 +3057,32 @@ class App(_TkBase):
                 segments=result.get("segments", 0),
                 provider_message_id=result.get("provider_message_id")))
             self._logged_results += 1
+            prune_log(self.store.data["log"])
+        # Coalesced refresh (v1.2 I6): refresh_all rebuilds
+        # every tree and re-runs report_rows over the whole
+        # log, so one refresh per recipient made a large
+        # campaign O(n^2) in refresh work. Schedule at most
+        # one refresh per event-loop turn instead.
+        self._schedule_refresh()
+
+    def _schedule_refresh(self):
+        """Schedule refresh_all once; further calls before the
+        turn runs are coalesced (v1.2 I6)."""
+        if getattr(self, "_refresh_pending", False):
+            return
+        self._refresh_pending = True
         # after() needs the main loop: in the smoke harness
         # there is none, so a worker-thread after() raises
         # RuntimeError there. Degrade to "refresh on the next
         # manual refresh" instead of a traceback (v1.1).
         try:
-            self.after(0, self.refresh_all)
+            self.after(0, self._refresh_soon)
         except RuntimeError:
-            pass
+            self._refresh_pending = False
+
+    def _refresh_soon(self):
+        self._refresh_pending = False
+        self.refresh_all()
 
     def _on_campaign_done(self, _results):
         try:
@@ -2797,6 +3116,7 @@ class App(_TkBase):
                     campaign=campaign.get("name", "") if campaign else "",
                     segments=result.get("segments", 0),
                     provider_message_id=result.get("provider_message_id")))
+            prune_log(self.store.data["log"])
             self._logged_results = len(self._runner.results)
 
     def _pause_campaign(self):
@@ -3080,12 +3400,12 @@ class App(_TkBase):
             "Sends SMS only through your own gateway accounts. "
             "Accepted by the gateway is not the same as delivered -- "
             "delivery is uncertain unless a provider receipt says otherwise. "
-            "SMPP transport is not implemented in v1.0.")
+            "SMPP transport is not implemented.")
 
     # -- refresh ----------------------------------------------------
     def refresh_all(self):
         data = self.store.data
-        total_segments = sum(int(e.get("segments", 0) or 0)
+        total_segments = sum(_safe_int(e.get("segments", 0) or 0)
                              for e in data.get("counts", []))
         # "Segments sent" is caps-records derived; the Reports
         # text is log-derived -- label the source so the two
@@ -3179,7 +3499,7 @@ class App(_TkBase):
             name = account_names.get(account) or account
             report_lines.append(
                 f"  {name}: {_row_line(report['by_account'][account])}")
-        log_segments = sum(int(r.get("segments", 0) or 0)
+        log_segments = sum(_safe_int(r.get("segments", 0) or 0)
                            for r in data.get("log", []))
         if log_segments != total_segments:
             # Dashboard (caps records) and Reports (send log)
@@ -3192,6 +3512,14 @@ class App(_TkBase):
                 "differ when a log row was cleared, a counts entry "
                 "was hand-edited, or a send was recorded in one "
                 "place only.")
+        # The log is capped at the newest LOG_MAX_ROWS rows
+        # (v1.2 L9): say so where the totals are shown, so a
+        # capped log is never mistaken for a complete history.
+        if len(data.get("log", [])) >= LOG_MAX_ROWS:
+            report_lines.append(
+                f"Note: the send log keeps only the newest "
+                f"{LOG_MAX_ROWS} rows; older rows were dropped, so "
+                "these totals cover the kept window only.")
         self.report_text.insert("1.0", "\n".join(report_lines))
         self.report_text.configure(state="disabled")
         self._update_settings_scrollbar()
@@ -3222,6 +3550,13 @@ class App(_TkBase):
                 tree.insert("", "end", iid=ids[index], values=row)
             else:
                 tree.insert("", "end", values=row)
+        # Re-apply the recorded sort (v1.2 L3): a refresh used
+        # to rebuild the rows in data order while the heading
+        # arrow still claimed the table was sorted.
+        sort_key = getattr(tree, "_sort_key", None)
+        if sort_key is not None and sort_key in tree["columns"]:
+            App._apply_tree_sort(tree, sort_key,
+                                 getattr(tree, "_sort_reverse", False))
 
     # -- close ------------------------------------------------------
     def _on_close(self):
@@ -3249,7 +3584,7 @@ def main(argv=None):
         print(f"{APP_NAME} {APP_VERSION}\n"
               "Usage: python smssender-pro.py [--version] [--help]\n"
               "Sends SMS only through your own gateway accounts.\n"
-              "No send is available from the command line in v1.0.")
+              "No send is available from the command line.")
         return 0
     if tk is None:
         print("Tkinter is not available. Install Python with Tkinter "

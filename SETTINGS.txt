@@ -59,7 +59,10 @@ silently: loading a file with a clamped value adds it to the
 load warning, and saving in Settings writes the clamped value
 back into the entry, so the box shows what was actually saved.
 A value that cannot be read as a number is refused with an
-error instead. Ranges: global_daily_cap 0-100000,
+error instead. A fractional number (100.9) is refused too --
+caps and settings must be whole numbers, and the app says
+so instead of silently truncating 100.9 to 100. Ranges:
+global_daily_cap 0-100000,
 per_minute_limit 1-600, http_timeout 1-120.
 
 SETTINGS ARE VALIDATED BEFORE THEY ARE APPLIED
@@ -75,10 +78,22 @@ BACKUP / RESTORE
 Dashboard or Settings > Backup data: saves a timestamped copy.
 Restore data: if the data file is corrupt, the app offers at
 startup to restore from a backup or start fresh -- no raw
-traceback, and you are never locked out. You can still restore
+traceback, and you are never locked out. The restore tries
+smssender_data.json.bak first (the newest known-good state),
+then the newest file in backups/. You can still restore
 by hand: close the app, copy a backup over
 smssender_data.json, and reopen. A backup from a newer app
 version is refused on load.
+
+SEND LOG
+--------
+The send log keeps only the newest 2,000 rows: older rows
+are dropped when the log is loaded and as new sends arrive,
+and Reports says so where the totals are shown, so the tree
+and the totals can never silently disagree. The dry run is
+cap-aware including the per-minute limit: with the window
+already full it reports 0 segments sendable, not the full
+list, and names the rate limit.
 
 RESET / START FRESH
 -------------------

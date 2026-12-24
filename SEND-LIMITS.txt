@@ -30,4 +30,11 @@ UCS-2 per segment) and each segment counts against the caps.
 The per-minute rate limit is persisted in the data file
 (recent_sends), so it survives restarts and applies across
 campaigns, unlike the daily/monthly caps it is not reset by
-starting a new campaign.
+starting a new campaign. The dry run counts it too: with
+the window already full it reports 0 segments sendable and
+names the rate limit, instead of claiming the full list.
+
+The send log keeps only the newest 2,000 rows (see
+SETTINGS.txt): older rows are dropped on load and as new
+sends arrive, and Reports says so where the totals are
+shown.
