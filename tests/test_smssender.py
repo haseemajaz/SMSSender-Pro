@@ -177,12 +177,28 @@ class EncodingTests(unittest.TestCase):
         self.assertEqual(segments, 3)
 
     def test_ucs2_single(self):
-        enc, units, segments, limit = ss.count_segments("😀" * 70)
+        # A BMP character is one UTF-16 unit: 70 of them fit
+        # in one segment. ("é" would not work here -- it is in
+        # the GSM-7 alphabet.)
+        enc, units, segments, limit = ss.count_segments("م" * 70)
         self.assertEqual((enc, units, segments, limit), ("UCS-2", 70, 1, 70))
+
+    def test_ucs2_counts_utf16_units(self):
+        # An emoji is one code point but TWO UTF-16 code units
+        # (v1.3 L3): 70 emoji cost 140 units, i.e. 3 segments,
+        # not the 1 segment code-point counting claimed.
+        enc, units, segments, limit = ss.count_segments("😀" * 70)
+        self.assertEqual((enc, units, segments, limit), ("UCS-2", 140, 3, 67))
 
     def test_ucs2_concatenated(self):
         enc, units, segments, limit = ss.count_segments("😀" * 71)
-        self.assertEqual((enc, segments, limit), ("UCS-2", 2, 67))
+        self.assertEqual((enc, segments, limit), ("UCS-2", 3, 67))
+
+    def test_ucs2_bmp_boundary(self):
+        # 36 emoji cost 72 UTF-16 units: 2 segments, not 1.
+        _enc, units, segments, _l = ss.count_segments("😀" * 36)
+        self.assertEqual(units, 72)
+        self.assertEqual(segments, 2)
 
     def test_empty_message_zero_segments(self):
         self.assertEqual(ss.count_segments(""), ("GSM-7", 0, 0, 160))
@@ -1268,7 +1284,7 @@ class ReportTests(unittest.TestCase):
 
 class MiscTests(unittest.TestCase):
     def test_app_version(self):
-        self.assertEqual(ss.APP_VERSION, "1.2.0")
+        self.assertEqual(ss.APP_VERSION, "1.3.0")
         self.assertEqual(ss.SCHEMA_VERSION, 1)
 
     def test_copyright(self):
@@ -1281,7 +1297,7 @@ class MiscTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             code = ss.main(["--version"])
         self.assertEqual(code, 0)
-        self.assertIn("1.2.0", output.getvalue())
+        self.assertIn("1.3.0", output.getvalue())
 
     def test_cli_help(self):
         import contextlib
@@ -1438,10 +1454,29 @@ class V11RunnerTests(unittest.TestCase):
                          ["skipped", "skipped"])
         self.assertIn("Empty message", runner.results[0]["reason"])
 
-    def test_empty_field_renders_missing_and_still_sends(self):
-        # A contact with an empty first_name renders as
-        # "[missing]" (never silently blank), so the message is
-        # not empty and the send goes ahead.
+    def test_placeholder_only_message_is_refused(self):
+        # v1.3 L6: a template that renders to nothing but the
+        # placeholder fallback used to SEND the literal text
+        # "[missing]". The recipient with no first name is now
+        # skipped; the one with a name still sends.
+        def sender(account, to, body, sid):
+            self.assertNotIn("[missing]", body)
+            return {"status": "accepted", "provider_message_id": "SM1",
+                    "reason": "ok", "account_id": account["id"],
+                    "to": to, "segments": 1}
+
+        campaign, runner = self._run_campaign(
+            [{"phone": "+15551234567", "first_name": ""},
+             {"phone": "+447700900123", "first_name": "Bo"}],
+            sender, template_text="{first_name}")
+        self.assertEqual([r["status"] for r in runner.results],
+                         ["skipped", "accepted"])
+        self.assertIn("[missing]", runner.results[0]["reason"])
+
+    def test_partial_missing_field_still_sends(self):
+        # Only a message that is NOTHING but the fallback is
+        # refused (v1.3 L6): "Hi [missing]" still goes out,
+        # with the missing field shown, never silently blank.
         def sender(account, to, body, sid):
             if to == "+15551234567":
                 self.assertIn("[missing]", body)
@@ -1452,7 +1487,7 @@ class V11RunnerTests(unittest.TestCase):
         campaign, runner = self._run_campaign(
             [{"phone": "+15551234567", "first_name": ""},
              {"phone": "+447700900123", "first_name": "Bo"}],
-            sender, template_text="{first_name}")
+            sender, template_text="Hi {first_name}")
         self.assertEqual([r["status"] for r in runner.results],
                          ["accepted", "accepted"])
 
@@ -1842,6 +1877,374 @@ class V12GatewayTests(unittest.TestCase):
         with mock.patch.object(sys, "stdout", output):
             self.assertEqual(ss.main(["--help"]), 0)
         self.assertNotIn("v1.0", output.getvalue())
+
+
+class V13StoreTests(unittest.TestCase):
+    def _payload(self, **overrides):
+        data = ss.default_data()
+        data.update(overrides)
+        return data
+
+    def test_validator_refuses_int_account_name(self):
+        data = self._payload(accounts=[dict(
+            ss.new_account(name="A", provider_type="twilio"),
+            name=123)])
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(data)
+        self.assertIn("not text", str(ctx.exception))
+
+    def test_validator_refuses_int_endpoint(self):
+        account = ss.new_account(name="A", provider_type="twilio")
+        account["endpoint"] = 123
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(accounts=[account]))
+        self.assertIn("endpoint", str(ctx.exception))
+
+    def test_validator_refuses_int_smpp_fields(self):
+        account = ss.new_account(name="S", provider_type="smpp")
+        account["smpp_host"] = 123
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(accounts=[account]))
+        self.assertIn("smpp_host", str(ctx.exception))
+        account["smpp_host"] = "h.example.com"
+        account["smpp_system_id"] = 7
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(accounts=[account]))
+        self.assertIn("smpp_system_id", str(ctx.exception))
+
+    def test_validator_refuses_int_template_text(self):
+        template = ss.new_template("T", "Hi")
+        template["text"] = 123
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(templates=[template]))
+        self.assertIn("not text", str(ctx.exception))
+
+    def test_validator_refuses_int_contact_phone(self):
+        lst = ss.new_list("L", [])
+        lst["contacts"] = [{"phone": 12345, "first_name": "A"}]
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(lists=[lst]))
+        self.assertIn("not text", str(ctx.exception))
+
+    def test_validator_refuses_negative_caps(self):
+        account = ss.new_account(name="A", provider_type="twilio")
+        account["daily_cap"] = -5
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(accounts=[account]))
+        self.assertIn("negative", str(ctx.exception))
+        account["daily_cap"] = 0
+        account["monthly_cap"] = -1
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload(self._payload(accounts=[account]))
+
+    def test_validator_refuses_schema_version_zero(self):
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(schema_version=0))
+        self.assertIn("schema_version", str(ctx.exception))
+
+    def test_validator_refuses_negative_rotator_index(self):
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(rotator_index=-1))
+        self.assertIn("rotator_index", str(ctx.exception))
+
+    def test_validator_refuses_int_counts_account_id(self):
+        data = self._payload(counts=[{"account_id": 7, "date": "2026-12-26",
+                                      "month": "2026-12", "segments": 3}])
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(data)
+        self.assertIn("account_id", str(ctx.exception))
+
+    def test_store_load_drops_future_recent_sends(self):
+        import tempfile
+        now = time.time()
+        data = self._payload(recent_sends=[now - 30, now + 3600,
+                                           now + 30 * 86400, now - 4000])
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "smssender_data.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            store = ss.Store(path)
+        # Only the 30s-old stamp survives: the future stamps
+        # are dropped and the 4000s-old one is outside the
+        # 3600s prune window.
+        self.assertEqual(store.data["recent_sends"], [now - 30])
+
+    def test_store_load_bool_country_code_resets_with_warning(self):
+        import tempfile
+        data = self._payload()
+        data["settings"]["default_country_code"] = True
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "smssender_data.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh)
+            store = ss.Store(path)
+        self.assertEqual(store.data["settings"]["default_country_code"], "1")
+        self.assertIn("default_country_code", store.load_warning)
+
+
+class V13SettingsTests(unittest.TestCase):
+    def test_coerce_country_code_rejects_bool(self):
+        value, valid, clamped = ss.coerce_setting("default_country_code", True)
+        self.assertEqual((value, valid, clamped), ("1", False, False))
+
+    def test_coerce_country_code_int_still_works(self):
+        value, valid, clamped = ss.coerce_setting("default_country_code", 44)
+        self.assertEqual((value, valid, clamped), ("44", True, False))
+
+    def test_coerce_int_refuses_numeric_string(self):
+        value, valid, clamped = ss.coerce_setting("per_minute_limit", "30")
+        self.assertEqual((value, valid, clamped), (30, False, False))
+
+    def test_validate_account_refuses_bool_string_float_caps(self):
+        for bad in (True, "100", 100.0):
+            problems = ss.validate_account(_account(daily_cap=bad))
+            self.assertTrue(any("whole number" in p for p in problems),
+                            f"daily_cap={bad!r} was accepted")
+            problems = ss.validate_account(_account(monthly_cap=bad))
+            self.assertTrue(any("whole number" in p for p in problems),
+                            f"monthly_cap={bad!r} was accepted")
+
+    def test_validate_account_refuses_int_name(self):
+        problems = ss.validate_account(_account(name=123))
+        self.assertTrue(any("must be text" in p for p in problems))
+
+
+class V13CapsTests(unittest.TestCase):
+    def test_check_caps_refuses_negative_cap(self):
+        ok, reason = ss.check_caps(_account(daily_cap=-5), [], dict(ss.DEFAULT_SETTINGS))
+        self.assertFalse(ok)
+        self.assertIn("negative", reason)
+
+    def test_check_caps_ignores_future_stamps(self):
+        settings = dict(ss.DEFAULT_SETTINGS)
+        settings["per_minute_limit"] = 1
+        now = time.time()
+        for stamp in (now + 3600, now + 30 * 86400):
+            ok, _reason = ss.check_caps(
+                _account(), [], settings, recent_timestamps=[stamp], now=now)
+            self.assertTrue(ok, f"future stamp {stamp - now}s ahead throttled")
+
+    def test_check_caps_recent_stamp_still_binds(self):
+        settings = dict(ss.DEFAULT_SETTINGS)
+        settings["per_minute_limit"] = 1
+        now = time.time()
+        ok, reason = ss.check_caps(
+            _account(), [], settings, recent_timestamps=[now - 10], now=now)
+        self.assertFalse(ok)
+        self.assertIn("rate_limit", reason)
+
+    def test_dry_run_ignores_future_stamps(self):
+        settings = dict(ss.DEFAULT_SETTINGS)
+        settings["per_minute_limit"] = 1
+        contacts = [{"phone": "+15551234567", "first_name": "Sara"}]
+        estimate = ss.dry_run_estimate(
+            contacts, "Hi", [], accounts=[_account()], counts=[], settings=settings,
+            recent_timestamps=[time.time() + 3600])
+        self.assertEqual(estimate["sendable_within_caps"], 1)
+        self.assertFalse(estimate["rate_limited"])
+
+
+class V13GatewayTests(unittest.TestCase):
+    def test_numeric_generic_message_id_trusted(self):
+        status, mid, _reason = ss.parse_provider_response(
+            "generic_json", 200, '{"sid": 12345}')
+        self.assertEqual(status, "accepted")
+        self.assertEqual(mid, "12345")
+
+    def test_numeric_twilio_message_id_trusted(self):
+        status, mid, _reason = ss.parse_provider_response(
+            "twilio", 201, '{"sid": 98765}')
+        self.assertEqual(status, "accepted")
+        self.assertEqual(mid, "98765")
+
+    def test_send_via_http_numeric_id_accepted(self):
+        def fake_open(request, timeout=15):
+            return _FakeResponse(201, '{"sid": 98765}')
+        result = ss.send_via_http(
+            _account(), "+15551234567", "Hi", urlopen=fake_open)
+        self.assertEqual(result["status"], "accepted")
+        self.assertEqual(result["provider_message_id"], "98765")
+
+    def test_twilio_messages_list_error_status_refused(self):
+        status, mid, reason = ss.parse_provider_response(
+            "twilio", 200,
+            '{"messages": [{"status": "1", "error-text": "bad number", '
+            '"message-id": "SMx"}]}')
+        self.assertEqual(status, "failed")
+        self.assertEqual(mid, "SMx")
+        self.assertIn("bad number", reason)
+
+    def test_twilio_messages_list_ok_status_accepted(self):
+        status, mid, _reason = ss.parse_provider_response(
+            "twilio", 200,
+            '{"messages": [{"status": "sent", "message-id": "SMok"}]}')
+        self.assertEqual(status, "accepted")
+        self.assertEqual(mid, "SMok")
+
+    def test_error_detail_flattens_dict_code(self):
+        self.assertIn("a", ss._error_detail({"code": {"a": 1}}))
+        self.assertNotIn("{'a': 1}", ss._error_detail({"code": {"a": 1}}))
+
+    def test_error_detail_flattens_error_list(self):
+        self.assertEqual(ss._error_detail({"error": ["bad number", "retry"]}),
+                         "bad number; retry")
+
+    def test_past_http_date_retry_after_is_invalid(self):
+        _status, _mid, reason = ss.parse_provider_response(
+            "twilio", 429, "{}",
+            retry_after="Wed, 21 Oct 2015 07:28:00 GMT")
+        self.assertIn("in the past", reason)
+
+    def test_future_http_date_retry_after_is_kept(self):
+        _status, _mid, reason = ss.parse_provider_response(
+            "twilio", 429, "{}",
+            retry_after="Wed, 21 Oct 2099 07:28:00 GMT")
+        self.assertIn("(Retry-After: Wed, 21 Oct 2099", reason)
+
+    def test_success_path_429_keeps_retry_after(self):
+        class _Resp(_FakeResponse):
+            headers = {"Retry-After": "45"}
+        result = ss.send_via_http(
+            _account(), "+15551234567", "Hi",
+            urlopen=lambda *a, **k: _Resp(429, "{}"))
+        self.assertEqual(result["status"], "uncertain")
+        self.assertIn("Retry-After: 45", result["reason"])
+
+
+class V13PhoneTests(unittest.TestCase):
+    def test_trunk_zero_after_uk_country_code(self):
+        ok, _n, code, _r = ss.validate_phone("+44 020 7946 0958")
+        self.assertFalse(ok)
+        self.assertEqual(code, "trunk_zero")
+
+    def test_trunk_zero_after_us_country_code(self):
+        ok, _n, code, _r = ss.validate_phone("+1 0123456789")
+        self.assertFalse(ok)
+        self.assertEqual(code, "trunk_zero")
+
+    def test_us_area_code_starting_with_zero_digit_ok(self):
+        # +1 202... is Washington DC: the 0 is in the area
+        # code, not a trunk zero after the 1-digit code.
+        ok, number, _c, _r = ss.validate_phone("+1 202 555 0123")
+        self.assertTrue(ok)
+        self.assertEqual(number, "+12025550123")
+
+    def test_italian_number_keeps_zero(self):
+        # +39 02... is a real Milan landline: Italy keeps
+        # the 0 after the country code.
+        ok, number, _c, _r = ss.validate_phone("+39 02 1234567")
+        self.assertTrue(ok)
+        self.assertEqual(number, "+39021234567")
+
+
+class V13ContactsTests(unittest.TestCase):
+    def test_duplicate_phone_header_refused(self):
+        contacts, invalid, dupes, notes = ss.parse_contacts_csv(
+            "phone,phone,first_name\n+15551234567,+15559876543,Sara\n")
+        self.assertEqual(contacts, [])
+        self.assertTrue(any("Duplicate" in n for n in notes))
+
+    def test_duplicate_other_header_refused(self):
+        contacts, _i, _d, notes = ss.parse_contacts_csv(
+            "phone,first_name,first_name\n+15551234567,Sara,Bo\n")
+        self.assertEqual(contacts, [])
+        self.assertTrue(any("first_name" in n for n in notes))
+
+    def test_single_phone_header_still_works(self):
+        contacts, invalid, _d, _n = ss.parse_contacts_csv(
+            "phone,first_name\n+15551234567,Sara\n")
+        self.assertEqual(len(contacts), 1)
+        self.assertEqual(invalid, 0)
+
+
+class V13TemplateTests(unittest.TestCase):
+    def test_hyphenated_placeholder_reported_missing(self):
+        rendered, missing = ss.render_template("{first-name} hi", {})
+        self.assertEqual(rendered, "{first-name} hi")
+        self.assertIn("first-name", missing)
+
+    def test_new_template_refuses_empty_name(self):
+        with self.assertRaises(ValueError):
+            ss.new_template("", "Hi")
+        with self.assertRaises(ValueError):
+            ss.new_template("   ", "Hi")
+
+    def test_new_campaign_refuses_empty_name(self):
+        with self.assertRaises(ValueError):
+            ss.new_campaign("", "l", "t")
+
+
+class V13RunnerTests(unittest.TestCase):
+    def _runner(self, contacts, template_text, accounts=None, sender=None):
+        campaign = ss.new_campaign("T", "l", "t")
+        done = []
+        runner = ss.CampaignRunner(
+            campaign, contacts, template_text,
+            accounts if accounts is not None else [_account()],
+            [], dict(ss.DEFAULT_SETTINGS), [],
+            sender=sender or (lambda *a: {"status": "accepted"}))
+        runner.on_done = lambda results: done.append(results)
+        return campaign, runner, done
+
+    def test_empty_list_campaign_fails_honestly(self):
+        campaign, runner, done = self._runner([], "Hi")
+        runner._run()
+        self.assertEqual(campaign["status"], "failed")
+        self.assertIn("empty", campaign.get("error", ""))
+        self.assertEqual(runner.results, [])
+        self.assertEqual(len(done), 1)
+
+    def test_int_template_fails_honestly_not_hang(self):
+        # v1.3 M1: an int template used to kill the worker
+        # thread with TypeError and hang the UI at
+        # "Sending..." forever. The guard fails the campaign
+        # with a named reason and still calls on_done.
+        campaign, runner, done = self._runner(
+            [{"phone": "+15551234567"}], 123)
+        runner.start()
+        runner._thread.join(timeout=5)
+        self.assertFalse(runner._thread.is_alive())
+        self.assertEqual(campaign["status"], "failed")
+        self.assertIn("AttributeError", campaign.get("error", ""))
+        self.assertEqual(len(done), 1)
+
+    def test_int_account_name_skips_honestly(self):
+        # validate_account now names the type instead of
+        # raising, so the runner records skips instead of
+        # dying in the thread.
+        account = _account(name=123)
+        sent = []
+        campaign, runner, done = self._runner(
+            [{"phone": "+15551234567", "first_name": "Sara"}], "Hi",
+            accounts=[account],
+            sender=lambda *a: sent.append(a) or {"status": "accepted"})
+        runner._run()
+        self.assertEqual(campaign["status"], "done")
+        self.assertEqual([r["status"] for r in runner.results], ["skipped"])
+        self.assertEqual(sent, [])
+
+    def test_placeholder_only_skipped_per_recipient(self):
+        campaign, runner, done = self._runner(
+            [{"phone": "+15551234567"}, {"phone": "+447700900123"}],
+            "{first_name} {last_name}")
+        runner._run()
+        self.assertEqual([r["status"] for r in runner.results],
+                         ["skipped", "skipped"])
+        self.assertTrue(all("[missing]" in r["reason"]
+                            for r in runner.results))
+
+
+class V13ReportTests(unittest.TestCase):
+    def test_unknown_status_shown_as_other(self):
+        rows = ss.report_rows([
+            {"phone": "+1", "status": "delivered", "account_id": "a",
+             "campaign": "C", "segments": 2, "at": "2026-12-26"},
+            {"phone": "+2", "status": "accepted", "account_id": "a",
+             "campaign": "C", "segments": 1, "at": "2026-12-26"},
+        ])
+        line = ss.report_row_line(rows["by_day"]["2026-12-26"])
+        self.assertIn("other 1", line)
+        self.assertIn("segments 3", line)
 
 
 if __name__ == "__main__":

@@ -61,7 +61,12 @@ back into the entry, so the box shows what was actually saved.
 A value that cannot be read as a number is refused with an
 error instead. A fractional number (100.9) is refused too --
 caps and settings must be whole numbers, and the app says
-so instead of silently truncating 100.9 to 100. Ranges:
+so instead of silently truncating 100.9 to 100. A setting
+stored as text in the data file (per_minute_limit "30") is
+refused the same way (v1.3): the file is reset to the default
+with a warning. (Typing a number in the Settings dialog
+still works -- the dialog parses its text entries before
+validating them.) Ranges:
 global_daily_cap 0-100000,
 per_minute_limit 1-600, http_timeout 1-120.
 

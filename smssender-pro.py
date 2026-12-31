@@ -80,7 +80,7 @@ APP_NAME = "SMSSender Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.2.0"
+APP_VERSION = "1.3.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "smssender_data.json")
@@ -226,7 +226,11 @@ def coerce_setting(key, value):
     if kind == "country_code":
         if isinstance(value, str) and re.fullmatch(r"[1-9][0-9]{0,3}", value.strip()):
             return value.strip(), True, False
-        if isinstance(value, int) and 1 <= value <= 9999:
+        # isinstance(True, int) is True in Python: a boolean
+        # used to become the string "True" and break every
+        # national-format number (v1.3 M2).
+        if isinstance(value, int) and not isinstance(value, bool) \
+                and 1 <= value <= 9999:
             return str(value), True, False
         return default, False, False
     if kind == "sender_id":
@@ -240,6 +244,11 @@ def coerce_setting(key, value):
         # (100.9 -> 100, valid, not clamped -- v1.2 I5). Refuse
         # it instead: the caller names the invalid field.
         if _is_fractional(value):
+            return default, False, False
+        # A numeric string ("30") used to coerce silently with
+        # no warning (v1.3 I10). Refuse it: the caller names
+        # the invalid field and the default is used instead.
+        if isinstance(value, str):
             return default, False, False
         try:
             number = int(value)
@@ -267,6 +276,12 @@ def validate_data_payload(raw):
     if isinstance(raw.get("schema_version"), int) \
             and raw["schema_version"] < 0:
         raise ValueError("'schema_version' cannot be negative")
+    # Schema 0 never existed (the app shipped on v1): a file
+    # claiming it is hand-edited or corrupt, and a future v2
+    # loader must not have to guess what "0" meant (v1.3 I1).
+    if raw.get("schema_version") == 0:
+        raise ValueError("'schema_version' 0 is not a supported "
+                         "schema version (this app uses schema v1)")
     if isinstance(raw.get("schema_version"), int) \
             and raw["schema_version"] > SCHEMA_VERSION:
         raise ValueError(
@@ -304,6 +319,12 @@ def validate_data_payload(raw):
                 raise ValueError("'recent_sends' must contain only numbers")
     if "rotator_index" in raw and not isinstance(raw["rotator_index"], int):
         raise ValueError("'rotator_index' must be a whole number")
+    # A negative rotation index is normalised by Python modulo
+    # and so never crashed, but it is not a value the app ever
+    # writes (v1.3 I2).
+    if isinstance(raw.get("rotator_index"), int) \
+            and raw["rotator_index"] < 0:
+        raise ValueError("'rotator_index' cannot be negative")
     # Scalar types inside the items (v1.2 M1): the shape check
     # above only proves each item is a dict. A counts entry
     # with "segments": "abc", a log row with "segments":
@@ -318,6 +339,15 @@ def validate_data_payload(raw):
                 f"counts entry for account {entry.get('account_id', '')!r} "
                 f"has 'segments' that is not a whole number: "
                 f"{entry.get('segments')!r}")
+        # An int account_id is silently ignored by count_for
+        # (it counts 0 for the string id), so a hand-edited
+        # counts entry would lose its segments with no warning
+        # (v1.3 I3).
+        if "account_id" in entry \
+                and not isinstance(entry["account_id"], str):
+            raise ValueError(
+                f"counts entry has 'account_id' that is not text: "
+                f"{entry.get('account_id')!r}")
     for row in raw.get("log", []) or []:
         if not _is_whole_number(row.get("segments", 0)):
             raise ValueError(
@@ -329,6 +359,37 @@ def validate_data_payload(raw):
                 raise ValueError(
                     f"account '{account.get('name', '')}' has '{key}' "
                     f"that is not a whole number: {account[key]!r}")
+            # A negative cap used to load cleanly and then be
+            # treated as "no cap" by enforcement (v1.3 L1):
+            # the cap a user set by hand was silently disabled.
+            if key in account and _is_whole_number(account[key]) \
+                    and account[key] < 0:
+                raise ValueError(
+                    f"account '{account.get('name', '')}' has '{key}' "
+                    f"that is negative: {account[key]!r}")
+        # String fields the code strips or regexes (v1.3 M1):
+        # a wrong-typed one loaded cleanly, then raised
+        # AttributeError/TypeError inside validate_account or
+        # render_template -- in the campaign thread, which
+        # hung the UI at "Sending..." forever.
+        for key in ("name", "endpoint", "smpp_host", "smpp_system_id"):
+            if key in account and not isinstance(account[key], str):
+                raise ValueError(
+                    f"account '{account.get('name', '')}' has '{key}' "
+                    f"that is not text: {account[key]!r}")
+    for template in raw.get("templates", []) or []:
+        if "text" in template and not isinstance(template["text"], str):
+            raise ValueError(
+                f"template '{template.get('name', '')}' has 'text' "
+                f"that is not text: {template['text']!r}")
+    for lst in raw.get("lists", []) or []:
+        for contact in lst.get("contacts", []):
+            if "phone" in contact \
+                    and not isinstance(contact["phone"], str):
+                raise ValueError(
+                    f"list '{lst.get('name', '')}' contains a contact "
+                    f"with 'phone' that is not text: "
+                    f"{contact['phone']!r}")
     return True
 
 
@@ -356,6 +417,19 @@ def default_data():
 # ------------------------------------------------------------------
 # Phone numbers: E.164 validation and normalisation
 # ------------------------------------------------------------------
+# Two-digit E.164 country codes (v1.3 L8): a 0 in third position
+# after one of these is a trunk zero pasted after the country
+# code. Italy (39) is deliberately absent: Italian landlines
+# keep the 0 (+39 02... is Milan).
+_TWO_DIGIT_COUNTRY_CODES = frozenset((
+    "20", "27", "30", "31", "32", "33", "34", "36", "40", "41",
+    "43", "44", "45", "46", "47", "48", "49", "51", "52", "53",
+    "54", "55", "56", "57", "58", "60", "61", "62", "63", "64",
+    "65", "66", "81", "82", "84", "86", "90", "91", "92", "93",
+    "94", "95", "98",
+))
+
+
 def normalise_phone(raw, default_country_code="1"):
     """Normalise a phone number to E.164 (+<digits>).
 
@@ -391,6 +465,20 @@ def normalise_phone(raw, default_country_code="1"):
         return None, "too_long"
     if digits.startswith("0"):
         return None, "leading_zero"
+    # A trunk zero after the country code (v1.3 L8): "+44 020..."
+    # or "+1 0123..." is a national number with the country code
+    # prepended, not the number it looks like. The country-code
+    # length matters: "1" and "7" are the only 1-digit codes, so
+    # a 0 right after them is a trunk zero; otherwise a 0 in
+    # third position is a trunk zero only when the first two
+    # digits are a 2-digit country code (a 3-digit code such as
+    # 370 or 420 can legitimately end in 0). Italy (39) is
+    # excluded: Italian landlines keep the 0 after the country
+    # code (+39 02... is a real Milan number).
+    if digits[0] in ("1", "7") and digits[1] == "0":
+        return None, "trunk_zero"
+    if digits[:2] in _TWO_DIGIT_COUNTRY_CODES and digits[2] == "0":
+        return None, "trunk_zero"
     return "+" + digits, "ok"
 
 
@@ -405,7 +493,7 @@ def validate_phone(raw, default_country_code="1"):
         "bad_char": "Contains characters that are not digits, +, spaces, dashes or brackets.",
         "no_digits": "Contains no digits.",
         "leading_zero": "Starts with 0 after the country code.",
-        "trunk_zero": "Starts with a trunk 0 -- enter the number in international format (+<country code>...) or with the country code.",
+        "trunk_zero": "Starts with a trunk 0 -- drop the 0 after the country code (e.g. +44 20..., not +44 020...), or enter the number in national format without a country code.",
     }
     return (normalised is not None, normalised, code,
             reasons.get(code, "Invalid number."))
@@ -453,21 +541,26 @@ def detect_encoding(text):
 
 
 def message_length_units(text):
-    """Septets (GSM-7) or characters (UCS-2) the message costs."""
+    """Septets (GSM-7) or UTF-16 code units (UCS-2) the message costs.
+
+    UCS-2 is counted in UTF-16 code units, not Python code
+    points: an emoji is one code point but two UTF-16 units,
+    and providers bill by the latter (v1.3 L3)."""
     if detect_encoding(text) == "GSM-7":
         total = 0
         for ch in text:
             total += 2 if ch in GSM7_EXTENDED else 1
         return total
-    return len(text)
+    return len(text.encode("utf-16-le", "surrogatepass")) // 2
 
 
 def count_segments(text):
     """Return (encoding, units, segments, per_segment_limit).
 
-    Single message: 160 GSM-7 septets / 70 UCS-2 chars.
-    Concatenated: 153 GSM-7 / 67 UCS-2 per segment.
-    Empty message is 0 segments.
+    Single message: 160 GSM-7 septets / 70 UCS-2 units.
+    Concatenated: 153 GSM-7 / 67 UCS-2 per segment. UCS-2
+    units are UTF-16 code units (v1.3 L3), so an emoji counts
+    as 2. Empty message is 0 segments.
     """
     if not text:
         return "GSM-7", 0, 0, 160
@@ -626,14 +719,23 @@ def validate_account(account):
     means the account is configured enough to attempt a send
     (SMPP accounts are validated but still refuse to send)."""
     problems = []
-    if not account.get("name", "").strip():
+    # A wrong-typed string field (v1.3 M1) used to raise
+    # AttributeError on .strip() here -- inside the campaign
+    # thread, that hung the UI. Name the type instead.
+    name = account.get("name", "")
+    if not isinstance(name, str):
+        problems.append("Account name must be text.")
+    elif not name.strip():
         problems.append("Account name is empty.")
     ptype = account.get("provider_type")
     if ptype not in PROVIDER_TYPES:
         problems.append(f"Unknown provider type: {ptype!r}.")
         return problems
     if ptype == "smpp":
-        if not account.get("smpp_host", "").strip():
+        smpp_host = account.get("smpp_host", "")
+        if not isinstance(smpp_host, str):
+            problems.append("SMPP host must be text.")
+        elif not smpp_host.strip():
             problems.append("SMPP host is empty.")
         try:
             port = int(account.get("smpp_port", 0))
@@ -642,14 +744,20 @@ def validate_account(account):
             return problems
         if not 1 <= port <= 65535:
             problems.append("SMPP port must be 1-65535.")
-        if not account.get("smpp_system_id", "").strip():
+        smpp_system_id = account.get("smpp_system_id", "")
+        if not isinstance(smpp_system_id, str):
+            problems.append("SMPP system ID must be text.")
+        elif not smpp_system_id.strip():
             problems.append("SMPP system ID is empty.")
         if not account.get("smpp_password"):
             problems.append("SMPP password is empty.")
         return problems
-    if not account.get("endpoint", "").strip():
+    endpoint = account.get("endpoint", "")
+    if not isinstance(endpoint, str):
+        problems.append("Endpoint URL must be text.")
+    elif not endpoint.strip():
         problems.append("Endpoint URL is empty.")
-    elif not re.match(r"^https?://", account["endpoint"].strip(), re.IGNORECASE):
+    elif not re.match(r"^https?://", endpoint.strip(), re.IGNORECASE):
         # URI schemes are case-insensitive (RFC 3986, v1.2
         # L12): a pasted HTTPS:// URL is valid.
         problems.append("Endpoint URL must start with http:// or https://.")
@@ -672,28 +780,24 @@ def validate_account(account):
         problems.append("Twilio auth token is empty.")
     if ptype == "vonage" and not account.get("api_secret"):
         problems.append("Vonage API secret is empty.")
-    try:
-        daily = int(account.get("daily_cap", 0))
-    except (TypeError, ValueError):
-        problems.append("Daily cap is not a number.")
-    else:
-        # A fractional cap used to be silently truncated
-        # (100.9 -> 100, v1.2 L5). Refuse it with a named
-        # reason instead; the dialog already refuses non-integer
-        # strings, this is the data-file / API path.
-        if _is_fractional(account.get("daily_cap", 0)):
-            problems.append("Daily cap must be a whole number.")
-        elif daily < 0:
-            problems.append("Daily cap cannot be negative.")
-    try:
-        monthly = int(account.get("monthly_cap", 0))
-    except (TypeError, ValueError):
-        problems.append("Monthly cap is not a number.")
-    else:
-        if _is_fractional(account.get("monthly_cap", 0)):
-            problems.append("Monthly cap must be a whole number.")
-        elif monthly < 0:
-            problems.append("Monthly cap cannot be negative.")
+    # The data-file path refuses bool/string/float caps via
+    # _is_whole_number (v1.2 M1); the dialog path used to accept
+    # them -- int(True) is 1, int("100") is 100, int(100.0) is
+    # 100 -- so a direct-API caller could set a cap the loader
+    # would refuse (v1.3 M2). Refuse them here too.
+    for key, label in (("daily_cap", "Daily"), ("monthly_cap", "Monthly")):
+        raw_cap = account.get(key, 0)
+        if isinstance(raw_cap, bool) or isinstance(raw_cap, str) \
+                or isinstance(raw_cap, float):
+            problems.append(f"{label} cap must be a whole number.")
+            continue
+        try:
+            cap = int(raw_cap)
+        except (TypeError, ValueError):
+            problems.append(f"{label} cap is not a number.")
+        else:
+            if cap < 0:
+                problems.append(f"{label} cap cannot be negative.")
     return problems
 
 
@@ -783,7 +887,32 @@ def _error_detail(parsed):
         return error
     if isinstance(error, dict):
         return _error_detail(error)
+    # An error LIST used to be dropped silently (v1.3 I5):
+    # flatten its readable items instead.
+    if isinstance(error, list):
+        parts = []
+        for item in error:
+            if isinstance(item, str) and item:
+                parts.append(item)
+            elif isinstance(item, dict):
+                detail = _error_detail(item)
+                if detail:
+                    parts.append(detail)
+        if parts:
+            return "; ".join(parts)
     code = parsed.get("code")
+    if isinstance(code, dict):
+        # A dict code used to render as a raw Python dict
+        # ("provider code {'a': 1}", v1.3 I5): flatten it.
+        nested = _error_detail(code)
+        if nested:
+            return nested
+        return "provider code " + ", ".join(
+            f"{key}: {value}" for key, value in code.items())
+    if isinstance(code, list):
+        parts = [str(item) for item in code if item not in (None, "")]
+        if parts:
+            return "provider code " + ", ".join(parts)
     if code not in (None, ""):
         return f"provider code {code}"
     return ""
@@ -807,11 +936,35 @@ def _retry_after_text(retry_after):
         pass
     try:
         import email.utils
-        if email.utils.parsedate_to_datetime(value) is not None:
+        parsed_date = email.utils.parsedate_to_datetime(value)
+        if parsed_date is not None:
+            # An HTTP-date in the PAST used to be surfaced
+            # verbatim as if it were a valid future delay
+            # (v1.3 I6): a provider asking us to wait until
+            # yesterday is not a delay at all.
+            from datetime import timezone
+            if parsed_date.tzinfo is None:
+                parsed_date = parsed_date.replace(tzinfo=timezone.utc)
+            if parsed_date <= datetime.now(timezone.utc):
+                return (f" (Retry-After date {value!r} is in the past, "
+                        "ignored)")
             return f" (Retry-After: {value})"
     except (TypeError, ValueError, OverflowError):
         pass
     return f" (Retry-After value {value!r} is not a valid delay, ignored)"
+
+
+def _as_message_id(value):
+    """A provider message id as a string, or None.
+
+    Providers may return the id as a number (v1.3 L4): a bare
+    {"sid": 12345} used to report "uncertain" even though the
+    send happened. Bools are not ids."""
+    if isinstance(value, str) and value:
+        return value
+    if isinstance(value, int) and not isinstance(value, bool):
+        return str(value)
+    return None
 
 
 def parse_provider_response(provider_type, status_code, body_text,
@@ -843,18 +996,38 @@ def parse_provider_response(provider_type, status_code, body_text,
                        "messages", "uuid")
         for key in id_keys:
             value = parsed.get(key)
-            if isinstance(value, str) and value:
-                message_id = value
+            message_id = _as_message_id(value)
+            if message_id is not None:
                 break
             if isinstance(value, list) and value and isinstance(value[0], dict):
-                message_id = value[0].get("message-id") or value[0].get("id")
-                break
+                message_id = _as_message_id(value[0].get("message-id")) \
+                    or _as_message_id(value[0].get("id"))
+                if message_id is not None:
+                    break
         if provider_type == "vonage" and isinstance(parsed.get("messages"), list) \
                 and parsed["messages"]:
             first = parsed["messages"][0]
             if isinstance(first, dict) and str(first.get("status")) != "0":
-                return "failed", first.get("message-id"), \
+                return "failed", _as_message_id(first.get("message-id")), \
                     f"Vonage refused the message: {first.get('error-text', 'status ' + str(first.get('status')))}"
+        if provider_type == "twilio" and isinstance(parsed.get("messages"), list) \
+                and parsed["messages"]:
+            # A Twilio messages-list error status used to be
+            # ignored: a refused message in that shape reported
+            # "accepted" because the id was trusted without
+            # checking its status (v1.3 L5). Real Twilio returns
+            # 201 + sid, so this shape is hypothetical -- but a
+            # refused message must never report accepted.
+            first = parsed["messages"][0]
+            if isinstance(first, dict) and first.get("status") is not None:
+                status_text = str(first.get("status")).lower()
+                if status_text in ("failed", "undelivered", "error") \
+                        or (status_text.isdigit() and status_text != "0"):
+                    detail = first.get("error-text") or first.get("error_text") \
+                        or ("status " + str(first.get("status")))
+                    return "failed", _as_message_id(first.get("message-id")) \
+                        or _as_message_id(first.get("id")), \
+                        f"Twilio refused the message: {detail}"
     if 200 <= status_code < 300:
         if message_id:
             return "accepted", message_id, \
@@ -968,10 +1141,27 @@ def send_via_http(account, to_number, body, sender_id="", timeout=15,
                 "account_id": account.get("id"), "to": to_number,
                 "segments": segments}
     status, message_id, reason = parse_provider_response(
-        account.get("provider_type"), status_code, body_text)
+        account.get("provider_type"), status_code, body_text,
+        # A 429 delivered as a response object (not raised by
+        # urlopen) used to drop its Retry-After header: the
+        # success path never read response headers (v1.3 I6).
+        # Narrow in practice -- urllib raises HTTPError for
+        # 429 -- but a custom opener can return one.
+        retry_after=_response_retry_after(response))
     return {"status": status, "provider_message_id": message_id,
             "reason": reason, "account_id": account.get("id"),
             "to": to_number, "segments": segments}
+
+
+def _response_retry_after(response):
+    """Read a Retry-After header off a response object, if any."""
+    try:
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            return headers.get("Retry-After")
+    except Exception:
+        pass
+    return None
 
 # ------------------------------------------------------------------
 # Caps: checked BEFORE sending, per account / global / per-minute
@@ -1030,6 +1220,13 @@ def check_caps(account, counts, settings, segments=1, now=None,
     # check_caps was called directly (v1.1 I2). Refuse with a
     # named reason instead; the normal path validates accounts
     # first, so this is a defence, not the happy path.
+    # A bool is an int in Python (True == 1), and a negative
+    # cap used to be treated as "no cap" (v1.3 L1): refuse
+    # both here too, so enforcement never silently disables
+    # a cap the user set.
+    if isinstance(account.get("daily_cap"), bool):
+        return False, (f"daily_cap: account '{account.get('name')}' "
+                       "has a daily cap that is not a whole number")
     try:
         daily = int(account.get("daily_cap") or 0)
     except (TypeError, ValueError):
@@ -1038,6 +1235,12 @@ def check_caps(account, counts, settings, segments=1, now=None,
     if _is_fractional(account.get("daily_cap") or 0):
         return False, (f"daily_cap: account '{account.get('name')}' "
                        "has a daily cap that is not a whole number")
+    if daily < 0:
+        return False, (f"daily_cap: account '{account.get('name')}' "
+                       "has a negative daily cap")
+    if isinstance(account.get("monthly_cap"), bool):
+        return False, (f"monthly_cap: account '{account.get('name')}' "
+                       "has a monthly cap that is not a whole number")
     try:
         monthly = int(account.get("monthly_cap") or 0)
     except (TypeError, ValueError):
@@ -1046,6 +1249,9 @@ def check_caps(account, counts, settings, segments=1, now=None,
     if _is_fractional(account.get("monthly_cap") or 0):
         return False, (f"monthly_cap: account '{account.get('name')}' "
                        "has a monthly cap that is not a whole number")
+    if monthly < 0:
+        return False, (f"monthly_cap: account '{account.get('name')}' "
+                       "has a negative monthly cap")
     if daily > 0 and count_for(counts, account.get("id"), "daily",
                                today_str(day)) + segments > daily:
         return False, (f"daily_cap: account '{account.get('name')}' "
@@ -1058,6 +1264,11 @@ def check_caps(account, counts, settings, segments=1, now=None,
         global_cap = int(settings.get("global_daily_cap") or 0)
     except (TypeError, ValueError):
         return False, "global_daily_cap: the global daily cap is not a number"
+    if isinstance(settings.get("global_daily_cap"), bool) \
+            or _is_fractional(settings.get("global_daily_cap") or 0):
+        return False, "global_daily_cap: the global daily cap is not a whole number"
+    if global_cap < 0:
+        return False, "global_daily_cap: the global daily cap is negative"
     if global_cap > 0 and global_count_for(counts, "daily",
                                            today_str(day)) + segments > global_cap:
         return False, (f"global_daily_cap: reached the global daily "
@@ -1066,9 +1277,17 @@ def check_caps(account, counts, settings, segments=1, now=None,
         per_minute = int(settings.get("per_minute_limit") or 0)
     except (TypeError, ValueError):
         return False, "rate_limit: the per-minute limit is not a number"
+    if isinstance(settings.get("per_minute_limit"), bool) \
+            or _is_fractional(settings.get("per_minute_limit") or 0):
+        return False, "rate_limit: the per-minute limit is not a whole number"
+    if per_minute < 0:
+        return False, "rate_limit: the per-minute limit is negative"
     if per_minute > 0 and recent_timestamps is not None:
         now_ts = now if now is not None else time.time()
-        recent = [t for t in recent_timestamps if now_ts - t < 60]
+        # A future stamp (clock skew, v1.3 L2) used to count as
+        # recent: now_ts - t is negative, and negative < 60.
+        # Only stamps at or before now, inside the window, bind.
+        recent = [t for t in recent_timestamps if 0 <= now_ts - t < 60]
         if len(recent) + 1 > per_minute:
             return False, (f"rate_limit: reached {per_minute} sends "
                            f"per minute")
@@ -1225,6 +1444,18 @@ def parse_contacts_csv(text, default_country_code="1"):
         if candidate in header:
             phone_idx = header.index(candidate)
             break
+    if phone_idx is not None:
+        # A duplicate header used to silently overwrite the
+        # phone: with "phone,phone,first_name" the second phone
+        # column won and a wrong number was imported with
+        # invalid = 0 (v1.3 L9). Refuse the file instead.
+        seen_names = [name for name in header if name]
+        dupes = sorted({name for name in seen_names
+                        if seen_names.count(name) > 1})
+        if dupes:
+            return [], 0, 0, [
+                "Duplicate column header(s): " + ", ".join(dupes) +
+                " -- the file was not imported."]
     data_rows = rows
     field_names = []
     if phone_idx is not None:
@@ -1286,6 +1517,17 @@ def parse_contacts_csv(text, default_country_code="1"):
 # Templates: {first_name} / {last_name} / custom fields
 # ------------------------------------------------------------------
 TEMPLATE_FIELD_RE = re.compile(r"\{([A-Za-z0-9_]+)\}")
+# A placeholder with a hyphen, e.g. {first-name}, is not a
+# valid field name: the field regex above never matches it,
+# so it used to be sent literally with no warning (v1.3 I7).
+TEMPLATE_HYPHEN_RE = re.compile(r"\{([A-Za-z0-9_-]*-[A-Za-z0-9_-]*)\}")
+
+
+def hyphenated_placeholders(text):
+    """Placeholder names containing a hyphen, e.g. {first-name}.
+
+    Those are never substituted -- use underscores instead."""
+    return sorted(set(TEMPLATE_HYPHEN_RE.findall(text or "")))
 
 
 def template_fields(text):
@@ -1295,7 +1537,10 @@ def template_fields(text):
 def render_template(text, contact, fallback="[missing]"):
     """Render a template against a contact dict. Missing fields
     are shown as the fallback, never silently blank, and are
-    reported. Returns (rendered, missing_fields)."""
+    reported. Returns (rendered, missing_fields). A hyphenated
+    placeholder (e.g. {first-name}) is reported as missing too:
+    it is never substituted, so it would otherwise be sent
+    literally with no warning (v1.3 I7)."""
     missing = []
 
     def _replace(match):
@@ -1308,10 +1553,18 @@ def render_template(text, contact, fallback="[missing]"):
         return str(value)
 
     rendered = TEMPLATE_FIELD_RE.sub(_replace, text or "")
+    for field in hyphenated_placeholders(text):
+        if field not in missing:
+            missing.append(field)
     return rendered, missing
 
 
 def new_template(name, text):
+    # The dialogs refuse an empty name, but the API used to
+    # accept one (v1.3 I8): refuse it here too, so a direct
+    # caller cannot create a nameless template.
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Template name is empty.")
     return {
         "id": uuid.uuid4().hex[:12],
         "name": name,
@@ -1365,6 +1618,10 @@ def handle_stop_message(blacklist, phone):
 # Campaigns: dry-run, queue, pause/resume/cancel
 # ------------------------------------------------------------------
 def new_campaign(name, list_id, template_id):
+    # As with new_template (v1.3 I8): the dialog refuses an
+    # empty name, the API used not to.
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("Campaign name is empty.")
     return {
         "id": uuid.uuid4().hex[:12],
         "name": name,
@@ -1457,7 +1714,9 @@ def dry_run_estimate(contacts, template_text, blacklist,
         per_minute = _safe_int(settings.get("per_minute_limit") or 0)
         if per_minute > 0 and recent_timestamps is not None:
             now_ts = time.time()
-            recent = [t for t in recent_timestamps if now_ts - t < 60]
+            # Future stamps (clock skew, v1.3 L2) must not
+            # throttle the estimate, as in check_caps.
+            recent = [t for t in recent_timestamps if 0 <= now_ts - t < 60]
             headroom_sends = max(0, per_minute - len(recent))
             allowed = sum(p["segments"] for p in previews[:headroom_sends])
             if allowed < sendable_within_caps:
@@ -1516,9 +1775,32 @@ class CampaignRunner:
     def start(self):
         if self._thread is not None:
             return False
-        self._thread = threading.Thread(target=self._run, daemon=True)
+        self._thread = threading.Thread(target=self._run_guarded, daemon=True)
         self._thread.start()
         return True
+
+    def _run_guarded(self):
+        """Run _run, and fail honestly on an unexpected error.
+
+        A wrong-typed record used to kill the worker thread
+        silently -- validate_account raising AttributeError on
+        an int account name, render_template raising TypeError
+        on an int template -- while the UI sat at "Sending..."
+        forever: on_done was never called and the campaign
+        stayed "running" (v1.3 M1). The load validator now
+        refuses those values, but a bad record reaching the
+        runner by any other path must still fail the campaign
+        with a named reason instead of hanging it.
+        """
+        try:
+            self._run()
+        except Exception as exc:  # noqa: BLE001 -- last-resort guard
+            self.campaign["status"] = "failed"
+            self.campaign["error"] = (
+                f"Campaign stopped: {type(exc).__name__}: {exc}")
+            self.campaign["results"] = list(self.results)
+            if self.on_done:
+                self.on_done(self.results)
 
     def pause(self):
         self._pause.clear()
@@ -1547,6 +1829,17 @@ class CampaignRunner:
                 self.on_result(result)
 
     def _run(self):
+        # An empty list used to end "done" with 0 results
+        # (v1.3 L7): a campaign that sent nothing was recorded
+        # as a completed send. Fail it honestly instead.
+        if not self.contacts:
+            self.campaign["status"] = "failed"
+            self.campaign["error"] = ("No recipients -- the list is empty, "
+                                      "nothing was sent.")
+            self.campaign["results"] = []
+            if self.on_done:
+                self.on_done([])
+            return
         # An empty template is refused before anything is
         # attempted (v1.1 L14): every recipient would otherwise
         # get one provider-rejected failed row each.
@@ -1612,6 +1905,23 @@ class CampaignRunner:
                 result = {"phone": contact.get("phone", ""), "status": "skipped",
                           "reason": "Empty message for this recipient -- "
                                     "the rendered text is empty, nothing was sent.",
+                          "provider_message_id": None, "account_id": None,
+                          "segments": 0}
+                self.results.append(result)
+                if self.on_result:
+                    self.on_result(result)
+                continue
+            # A template that renders to nothing but the
+            # placeholder fallback (e.g. "{first_name}" for a
+            # contact with no first name) used to SEND the
+            # literal text "[missing]" (v1.3 L6). Refuse it
+            # per recipient instead: nothing goes out that is
+            # only the fallback.
+            if "[missing]" in rendered \
+                    and not rendered.replace("[missing]", "").strip():
+                result = {"phone": contact.get("phone", ""), "status": "skipped",
+                          "reason": "Message would be only the placeholder "
+                                    "fallback '[missing]' -- nothing was sent.",
                           "provider_message_id": None, "account_id": None,
                           "segments": 0}
                 self.results.append(result)
@@ -1820,10 +2130,12 @@ class Store:
                         f"account '{account.get('name', '')}' {key} is "
                         "stored unprotected -- open and re-save the "
                         "account to protect it")
-        # Prune per-minute timestamps older than the window.
+        # Prune per-minute timestamps older than the window --
+        # and future ones (v1.3 L2): a stamp 30 days ahead used
+        # to survive load and throttle sends for days.
         now = time.time()
         data["recent_sends"] = [t for t in data.get("recent_sends", [])
-                                if now - float(t) < 3600]
+                                if 0 <= now - float(t) < 3600]
         # Cap the stored send log (v1.2 L9): the tree renders
         # the last 2,000 rows and Reports counts them all, so
         # an unbounded log made the two disagree while the
@@ -1907,6 +2219,26 @@ def report_rows(log, campaigns=None):
         by_campaign[campaign]["segments"] += _safe_int(row.get("segments", 0) or 0)
     return {"by_day": by_day, "by_account": by_account,
             "by_campaign": by_campaign}
+
+
+def report_row_line(row):
+    """One human line for a report_rows row dict.
+
+    Unknown statuses (e.g. "delivered" in a hand-edited log)
+    used to be counted in the dict and in the segment totals
+    but never displayed, so the breakdown disagreed with the
+    totals (v1.3 I4). They are shown as "other" now.
+    """
+    text = (f"accepted {row['accepted']}, failed {row['failed']}, "
+            f"uncertain {row['uncertain']}, skipped {row['skipped']}")
+    if row.get("queued"):
+        text += f", queued {row['queued']}"
+    other = sum(value for key, value in row.items()
+                if key not in ("accepted", "failed", "uncertain",
+                               "skipped", "queued", "segments"))
+    if other:
+        text += f", other {other}"
+    return text + f", segments {row['segments']}"
 
 
 def log_to_csv(rows):
@@ -1994,6 +2326,7 @@ class App(_TkBase):
         self.geometry("980x640")
         self.minsize(860, 540)
         self._runner = None
+        self._close_pending = False
         self._setting_vars = {}
         self._theme_var = tk.StringVar(value=self._theme)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
@@ -2019,6 +2352,13 @@ class App(_TkBase):
             if ok:
                 self.settings = self.store.data["settings"]
                 self._theme = self.settings.get("theme", "Light")
+                # A Dark-themed backup used to restore Dark in
+                # settings but leave the whole window Light until
+                # restart: the theme was never applied, and the
+                # theme combobox still showed the old theme
+                # (v1.3 L11). Apply it and sync the variable.
+                self._theme_var.set(self._theme)
+                self._apply_theme()
                 self.refresh_all()
                 self._set_status(f"Data restored: {note}")
                 return
@@ -2365,11 +2705,22 @@ class App(_TkBase):
         ttk.Label(self.tab_dash,
                   text=f"Credentials are stored with: {label}.",
                   foreground=THEMES[self._theme]["muted"]).pack(anchor="w")
-        ttk.Label(self.tab_dash,
-                  text="First-run checklist: 1) add a gateway account in "
-                       "Accounts, 2) import contacts, 3) write a template, "
-                       "4) dry-run a campaign before sending.",
-                  wraplength=900, justify="left").pack(anchor="w", pady=4)
+        self.dash_checklist_label = ttk.Label(
+            self.tab_dash,
+            text="First-run checklist: 1) add a gateway account in "
+                 "Accounts, 2) import contacts, 3) write a template, "
+                 "4) dry-run a campaign before sending.",
+            wraplength=900, justify="left")
+        self.dash_checklist_label.pack(anchor="w", pady=4)
+        # The checklist used to wrap at a fixed 900px, wider
+        # than the 860px minimum window, so at minimum size its
+        # tail ran off the right edge with no scrollbar (v1.3
+        # L13). Track the window width instead. The binding is
+        # on the window, not the tab: a hidden notebook tab gets
+        # no Configure event on resize, so a tab binding would
+        # leave the wraplength stale whenever another tab was
+        # selected.
+        self.bind("<Configure>", self._resize_checklist, add="+")
         self.dash_total_label = ttk.Label(self.tab_dash, text="Messages sent: 0")
         self.dash_total_label.pack(anchor="w")
         self.dash_caps_label = ttk.Label(self.tab_dash, text="Caps: none set")
@@ -2381,6 +2732,16 @@ class App(_TkBase):
             ("Backup data", self._backup_data),
             ("About", self._show_about),
         ])
+
+    def _resize_checklist(self, event):
+        """Keep the Dashboard checklist inside the window.
+
+        The label wraps at `wraplength`; tracking the window
+        width (minus the notebook/tab padding) keeps the tail
+        readable at the 860px minimum instead of running off
+        the edge (v1.3 L13)."""
+        width = max(200, event.width - 40)
+        self.dash_checklist_label.configure(wraplength=width)
 
     # -- Accounts ---------------------------------------------------
     def _build_accounts(self):
@@ -2556,8 +2917,17 @@ class App(_TkBase):
         account = self._selected_account()
         if account is None:
             return
-        if messagebox.askyesno("Delete account",
-                               f"Delete account '{account.get('name')}'?"):
+        # Unlike lists and templates, campaigns do not bind an
+        # account by id -- they rotate across every enabled
+        # account -- so any campaign may use this one (v1.3 I12).
+        # Say so instead of deleting silently from the pool.
+        text = f"Delete account '{account.get('name')}'?"
+        if self.store.data["campaigns"]:
+            count = len(self.store.data["campaigns"])
+            text += (f"\nWarning: {count} campaign(s) exist and rotate "
+                     "across all enabled accounts -- deleting this "
+                     "account removes it from the rotation pool.")
+        if messagebox.askyesno("Delete account", text):
             self.store.data["accounts"].remove(account)
             self.store.save()
             self.refresh_all()
@@ -2998,6 +3368,29 @@ class App(_TkBase):
             messagebox.showinfo("Already running", "A campaign is already running.")
             return
         estimate = self._estimate_for(lst, template)
+        # A campaign with no sendable recipients used to be
+        # confirmed and then recorded "done" having sent nothing
+        # (v1.3 L7). Refuse it before anything starts.
+        if estimate["recipients"] == 0:
+            messagebox.showwarning(
+                "No recipients",
+                "This campaign has no sendable recipients -- the "
+                "list is empty or every number is suppressed. "
+                "Nothing was sent.")
+            return
+        # A template that renders to nothing but the placeholder
+        # fallback for every recipient (v1.3 L6) is refused the
+        # same way; the runner still refuses it per recipient
+        # as defence in depth.
+        if estimate["previews"] and all(
+                not p["rendered"].replace("[missing]", "").strip()
+                for p in estimate["previews"]):
+            messagebox.showwarning(
+                "Nothing to send",
+                "Every message would be only the placeholder "
+                "fallback '[missing]' -- the template's fields "
+                "are empty for all recipients. Nothing was sent.")
+            return
         # The confirm now uses the dry-run numbers (v1.1 L4):
         # sendable / suppressed / segments, not the raw list
         # size (which counted suppressed numbers too).
@@ -3095,6 +3488,15 @@ class App(_TkBase):
         if self._runner is not None:
             self.store.data["rotator_index"] = self._runner._rotator._index
         self.store.save()
+        if getattr(self, "_close_pending", False):
+            # The user closed mid-send (v1.3 L12): the window
+            # was hidden while the in-flight send finished, so
+            # its record is saved -- now exit for real.
+            try:
+                self.destroy()
+            except Exception:
+                pass
+            return
         self.refresh_all()
         self.campaign_status_label.configure(text="Done.")
         self._set_status("Campaign finished.")
@@ -3351,6 +3753,18 @@ class App(_TkBase):
         pending = {}
         for key, var in self._setting_vars.items():
             raw = var.get()
+            # Settings entries are text by nature: an int
+            # setting typed as "30" must be parsed here, because
+            # coerce_setting refuses numeric strings from the
+            # data file (v1.3 I10 -- a JSON string where a number
+            # belongs is a type error, but a dialog box can only
+            # hold text).
+            if SETTING_SPECS[key][0] == "int":
+                try:
+                    raw = int(str(raw).strip())
+                except (TypeError, ValueError):
+                    invalid.append(key)
+                    continue
             coerced, valid, was_clamped = coerce_setting(key, raw)
             if not valid:
                 invalid.append(key)
@@ -3466,11 +3880,17 @@ class App(_TkBase):
              row.get("reason", ""))
             for row in data.get("log", [])[-2000:]])
         for tree in (self.log_tree, self.account_tree):
+            # The dark palette was defined but never used: the
+            # light colours were applied in Dark mode too, where
+            # "accepted" green and "skipped" grey are dim against
+            # the near-black tree background (v1.3 L10).
+            colours = (STATUS_COLOURS_DARK if self._theme == "Dark"
+                       else STATUS_COLOURS)
             for item in tree.get_children(""):
                 status = tree.set(item, "status") if "status" in tree["columns"] else ""
-                if status in STATUS_COLOURS:
+                if status in colours:
                     tag = status
-                    tree.tag_configure(tag, foreground=STATUS_COLOURS[status])
+                    tree.tag_configure(tag, foreground=colours[status])
                     tree.item(item, tags=(tag,))
         self.report_text.configure(state="normal")
         self.report_text.delete("1.0", "end")
@@ -3482,11 +3902,7 @@ class App(_TkBase):
         account_names = {a.get("id", ""): a.get("name", "")
                          for a in data.get("accounts", [])}
         def _row_line(row):
-            text = (f"accepted {row['accepted']}, failed {row['failed']}, "
-                    f"uncertain {row['uncertain']}, skipped {row['skipped']}")
-            if row.get("queued"):
-                text += f", queued {row['queued']}"
-            return text + f", segments {row['segments']}"
+            return report_row_line(row)
         report_lines = ["Per day:"]
         for day in sorted(report["by_day"]):
             report_lines.append(f"  {day}: {_row_line(report['by_day'][day])}")
@@ -3565,6 +3981,71 @@ class App(_TkBase):
                     and self._runner._thread.is_alive():
                 self._runner.cancel()
                 self._runner._thread.join(timeout=5)
+                if self._runner._thread.is_alive():
+                    # A slow in-flight send has not returned yet
+                    # (the HTTP timeout can be up to 120s). Saving
+                    # now would lose its record: the accepted send
+                    # would exist nowhere on disk (v1.3 L12).
+                    # Hide the window and finish closing when the
+                    # runner calls back with the result saved; the
+                    # failsafe below bounds the wait at 150s.
+                    self._close_pending = True
+                    self.withdraw()
+                    try:
+                        # Poll from the main thread: the runner's
+                        # on_done callback schedules the finish
+                        # with after(), which a worker thread
+                        # cannot reliably do when there is no
+                        # main loop running (and the smoke
+                        # harness has none). Polling every 500ms
+                        # closes the app as soon as the thread
+                        # is done, in every case.
+                        self.after(500, self._check_close_done)
+                        self.after(150000, self._force_close)
+                    except Exception:
+                        pass
+                    return
+            self._finish_campaign_on_close()
+            self.store.save()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _check_close_done(self):
+        """Main-thread poll for a close deferred on a slow send
+        (v1.3 L12): once the runner thread is done, merge its
+        results, save, and exit. Re-schedules itself while the
+        send is still in flight."""
+        if not getattr(self, "_close_pending", False):
+            return
+        if self._runner is not None and self._runner._thread is not None \
+                and self._runner._thread.is_alive():
+            try:
+                self.after(500, self._check_close_done)
+            except Exception:
+                pass
+            return
+        try:
+            self._finish_campaign_on_close()
+            self.store.save()
+        except Exception:
+            pass
+        try:
+            self.destroy()
+        except Exception:
+            pass
+
+    def _force_close(self):
+        """Failsafe for a close deferred on a slow send (v1.3
+        L12): if the runner never calls back, save whatever
+        results exist and exit anyway instead of lingering
+        hidden forever."""
+        if not getattr(self, "_close_pending", False):
+            return
+        try:
             self._finish_campaign_on_close()
             self.store.save()
         except Exception:

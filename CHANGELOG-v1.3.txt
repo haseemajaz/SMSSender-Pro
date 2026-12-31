@@ -1,0 +1,205 @@
+SMSSender Pro v1.3.0 — 26 December 2026
+============================================
+
+The third improvement release, by Tetra Technology. The v1.3
+audit (26 December 2026) probed fresh ground the v1.2 study
+never covered -- no High, two Mediums, thirteen Lows and
+eleven Infos -- and every finding is fixed here, each
+reproduced with a failing test first. No finding was dropped.
+
+What v1.3.0 fixes
+- M1, wrong-typed string fields kill the campaign thread
+  silently: validate_data_payload checked dict shapes and
+  whole-number scalars, but never string-field types. An
+  account with name=123 or endpoint=123 loaded cleanly,
+  then validate_account raised AttributeError on .strip()
+  inside the campaign thread, and an int template raised
+  TypeError in render_template -- the thread died, on_done
+  was never called, and the UI sat at "Sending..." forever.
+  The validator now refuses non-text name, endpoint, SMPP
+  host/system id, template text and contact phone with a
+  named reason; validate_account names a wrong-typed field
+  instead of raising; and the runner is guarded, so a bad
+  record reaching it by any other path fails the campaign
+  honestly (status "failed", named reason, on_done called)
+  instead of hanging it.
+- M2, a boolean default_country_code became the string
+  "True": coerce_setting accepted True as the int 1-9999
+  and returned "True", so every national-format number was
+  refused with "bad_char" and no hint why. The
+  country-code branch now excludes bools, the dialog path
+  (validate_account) refuses bool/string/float caps, and
+  the store load resets a boolean country code to the
+  default with a warning.
+- L1, negative caps accepted by the loader and treated as
+  "no cap": validate_data_payload accepted daily_cap -5,
+  and check_caps treated a cap of 0 or negative as "no
+  cap", silently disabling a cap the user set by hand.
+  The validator now refuses negative caps with a named
+  reason, and check_caps refuses a negative or boolean cap
+  as defence in depth.
+- L2, future recent_sends stamps throttle sends for days:
+  a stamp 30 days in the future survived load (only stamps
+  older than 3600s were pruned) and the window filter
+  counted it as recent. Load now drops future stamps, and
+  the window filter in check_caps and the dry-run estimate
+  only counts stamps at or before now.
+- L3, emoji / non-BMP characters undercount segments:
+  UCS-2 was counted in Python code points, so 70 emoji
+  cost 70 units / 1 segment while providers bill 140
+  UTF-16 units / 3 segments. UCS-2 is now counted in
+  UTF-16 code units.
+- L4, numeric provider message ids not trusted: a generic
+  {"sid": 12345} or a Twilio 201 {"sid": 98765} reported
+  "uncertain" even though the send happened. Numeric ids
+  are now trusted (as strings); bools are not ids.
+- L5, a Twilio messages-list error status ignored: a 200
+  with {"messages": [{"status": "1", "error-text": "bad
+  number"}]} reported "accepted" with the message id.
+  The Twilio messages-list status is now checked before
+  the id is trusted; a failed/undelivered/error status, or
+  a non-zero numeric status, reports "failed" with the
+  provider's text.
+- L6, a placeholder-only template sent the literal text
+  "[missing]": "{first_name}" for a contact with no first
+  name went out as "[missing]". The runner now skips such
+  a recipient with a named reason, and Send refuses a
+  campaign whose every message would be only the fallback.
+  A message that is only partly the fallback ("Hi
+  [missing]") still sends, as before.
+- L7, an empty-list campaign ended "done" with 0 results:
+  a campaign that sent nothing was recorded as a completed
+  send. Send now refuses a campaign with no sendable
+  recipients, and the runner fails it honestly (status
+  "failed", "No recipients") if it is started directly.
+- L8, a trunk zero after the country code silently
+  accepted: "+44 020..." and "+1 0123..." were accepted as
+  different numbers. A 0 after a 1-digit country code (1,
+  7) or after a 2-digit country code is now refused with
+  the trunk_zero reason. Genuine cases are spared: +1 202
+  (Washington DC) and +39 02 (Milan, where the 0 is kept)
+  still validate, and 3-digit codes ending in 0 (370, 420)
+  are not mistaken for a 2-digit code plus trunk zero.
+- L9, a CSV duplicate phone header silently overwrote the
+  phone: "phone,phone,first_name" imported the second
+  column's number with invalid = 0. A CSV with a duplicate
+  header is now refused with the duplicated name, and
+  nothing is imported.
+- L10, Dark-mode log status colours used the light
+  palette: STATUS_COLOURS_DARK was defined but never used,
+  so "accepted" green and "skipped" grey were dim against
+  the near-black tree. The log (and account) trees now use
+  the dark palette in Dark mode; the Dark Reports
+  screenshot shows bright green/red/amber/grey.
+- L11, restoring a Dark-themed backup left the UI Light
+  until restart: the restore path set the settings and
+  _theme but never called _apply_theme(), and the theme
+  combobox still showed the old theme. Restore now applies
+  the theme and syncs the picker; the Restore-Dark
+  screenshot shows the whole window Dark.
+- L12, closing mid-send with a slow in-flight send lost
+  that send's record: _on_close joined 5s, saved and
+  destroyed, so a 6s send was accepted but recorded
+  nowhere. Closing now hides the window and finishes
+  exiting only when the runner thread is done (polled from
+  the main thread every 500ms, with a 150s failsafe), so
+  the in-flight result is saved first. README line 18's
+  overclaim ("closing the app mid-send records every
+  remaining recipient as skipped") is corrected to match.
+- L13, the Dashboard checklist clipped at minimum window
+  width: it wrapped at a fixed 900px while the window
+  minimum is 860px, so its tail ran off the right edge.
+  The wraplength now tracks the window width (bound to the
+  window, not the tab -- a hidden notebook tab gets no
+  Configure event on resize). The Min-Dashboard screenshot
+  shows the full checklist at 860x540.
+- I1, schema_version 0 accepted: schema 0 never existed
+  (the app shipped on v1). It is now refused with a named
+  reason instead of being treated as current.
+- I2, rotator_index -1 accepted: harmless (Python modulo
+  normalised it), but never a value the app writes. It is
+  now refused.
+- I3, a counts entry with an int account_id silently
+  ignored by count_for (counted as 0 for the string id).
+  The validator now refuses a non-text account_id.
+- I4, report_rows counted an unknown status (e.g.
+  "delivered" in a hand-edited log) in its dict and segment
+  totals, but the Reports breakdown never displayed it.
+  Unknown statuses are now shown as "other" in the
+  breakdown line.
+- I5, _error_detail rendered a dict code as a raw dict
+  ("provider code {'a': 1}") and dropped an error list
+  silently. Dict codes are flattened, error lists are
+  joined with "; ".
+- I6, Retry-After edges: an HTTP-date in the past was
+  surfaced verbatim as if it were a valid future delay; a
+  429 delivered as a response object (not raised by
+  urlopen) dropped its Retry-After header, because the
+  success path never read response headers. A past date is
+  now named as in the past and ignored, and the success
+  path reads the header.
+- I7, a hyphenated placeholder {first-name} was left
+  literal with no warning. It is now reported as a missing
+  field by render_template (and listed by the new
+  hyphenated_placeholders helper): it is never
+  substituted, so the user is told.
+- I8, empty template/campaign names refused by the dialogs
+  but allowed by the new_template/new_campaign API. The API
+  now refuses an empty name with ValueError.
+- I10, settings numeric strings coerced silently:
+  per_minute_limit "30" became 30 with no warning.
+  coerce_setting now refuses a numeric string (reset to
+  the default with a warning). The Settings dialog still
+  accepts typed numbers: it parses its text entries to
+  int before coercing, since a dialog box can only hold
+  text. A negative setting is still clamped into range and
+  reported, as documented in SETTINGS.txt.
+- I11, CI had no Python 3.15 leg: Python 3.15.0 final
+  shipped 2026-10-09, latest 3.15.3 (2026-12-08). The
+  matrix now runs Ubuntu and Windows on 3.15 too -- 11
+  legs (Ubuntu 3.9/3.12/3.13/3.14/3.15, Windows
+  3.9/3.12/3.13/3.14/3.15, macOS 3.12).
+- I12, _delete_account gave no "campaigns use this"
+  warning, unlike _delete_list and _delete_template.
+  Deleting an account now warns that campaigns rotate
+  across all enabled accounts, so any campaign may use it.
+
+Not changed in v1.3.0
+- Live Windows run, live gateway send, and a real Windows
+  screenshot are still unrun (they need a real PC -- see
+  WINDOWS-ACCEPTANCE.md). The shipped screenshot.png is a
+  headless (xvfb) capture, not a real Windows screenshot;
+  it was refreshed for v1.3.0 because the Dashboard
+  checklist now wraps at the window width (L13), which
+  changed the dashboard at 900x600.
+- SMPP transport is still config-only, never claimed to
+  work. No SMS is ever sent by the tests (fakes/mocks only).
+- Rotation snapshot semantics are unchanged (I9): an
+  account deleted mid-campaign still sends with the
+  runner's snapshot, by design; when all accounts are
+  disabled or unconfigured, rotation still fails with the
+  generic "no usable account" reason (cap failures name
+  the specific cap).
+- Duplicate campaign names are still allowed (I8):
+  campaigns bind by id, so a duplicate name is harmless.
+
+Test results (working tree, 26 December 2026)
+- 287 unit tests (was 239), stdlib unittest, no network,
+  no GUI in the suite; 48 new tests (45 in new v1.3
+  classes, 2 UTF-16 segment tests and 1 placeholder test
+  in existing classes) plus three updated existing tests
+  (UCS-2 segment counts are now UTF-16 units; a
+  placeholder-only message is now refused instead of sent;
+  APP_VERSION 1.3.0). Count verified real -- 287
+  "def test" methods.
+- ruff 0.17.7, all checks passed (same subsets as CI).
+- GUI smoke under xvfb at 900x600, both themes: OK, with
+  new assertions for the Dark log colours (L10), the
+  checklist wraplength tracking the window (L13), the
+  Dark restore applying the theme (L11), and the close
+  deferring until a 6s in-flight send is recorded (L12).
+  Screenshots read back: Dark Reports shows the dark
+  palette; Restore-Dark shows the whole window Dark;
+  Min-Dashboard shows the full checklist at 860x540.
+- tools/package_release.py --check: OK.
+- Secret scan: clean.

@@ -26,13 +26,17 @@ SMPP provider               config-only           SMPP transport is not
 Per-message limits: a single SMS is 160 GSM-7 characters (70 UCS-2).
 Longer messages are sent as concatenated segments (153 GSM-7 / 67
 UCS-2 per segment) and each segment counts against the caps.
+UCS-2 is counted in UTF-16 code units (v1.3), so an emoji counts
+as 2 units: 70 emoji cost 140 units / 3 segments, not 1.
 
 The per-minute rate limit is persisted in the data file
 (recent_sends), so it survives restarts and applies across
 campaigns, unlike the daily/monthly caps it is not reset by
 starting a new campaign. The dry run counts it too: with
 the window already full it reports 0 segments sendable and
-names the rate limit, instead of claiming the full list.
+names the rate limit, instead of claiming the full list. A
+stamp dated in the future (clock skew) is ignored, not
+counted as recent (v1.3).
 
 The send log keeps only the newest 2,000 rows (see
 SETTINGS.txt): older rows are dropped on load and as new

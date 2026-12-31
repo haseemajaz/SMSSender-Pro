@@ -390,6 +390,187 @@ app.store.data["log"] = app.store.data["log"][:1]
 app.refresh_all()
 app.update()
 
+# v1.3 L10: Dark-mode log status colours must use the dark
+# palette, not the light one -- STATUS_COLOURS_DARK was
+# defined but never used. (tag_configure returns a Tcl
+# colour object, so compare str(...) of it.)
+app.store.data["log"].append(ss._log_row(
+    "+15559876543", "failed", "Gateway refused the message",
+    account_id=account["id"], campaign="Launch", segments=1,
+    provider_message_id=None))
+app.refresh_all()
+app.update()
+app._toggle_theme()
+app.update()
+assert app._theme == "Dark"
+assert str(app.log_tree.tag_configure("accepted", "foreground")) == \
+    ss.STATUS_COLOURS_DARK["accepted"], \
+    "Dark log 'accepted' still uses the light colour"
+assert str(app.log_tree.tag_configure("failed", "foreground")) == \
+    ss.STATUS_COLOURS_DARK["failed"], \
+    "Dark log 'failed' still uses the light colour"
+app._toggle_theme()
+app.update()
+assert app._theme == "Light"
+assert str(app.log_tree.tag_configure("accepted", "foreground")) == \
+    ss.STATUS_COLOURS["accepted"], \
+    "Light log 'accepted' lost the light colour"
+app.store.data["log"] = app.store.data["log"][:1]
+app.refresh_all()
+app.update()
+
+# v1.3 L13: the Dashboard checklist must wrap inside the
+# window at minimum size -- its fixed 900px wraplength used
+# to run off the right edge at 860px wide. Select the
+# Dashboard tab first so the label is mapped and measurable.
+app.nb.select(0)
+app.update()
+app.geometry("860x540")
+app.update()
+assert int(app.dash_checklist_label.cget("wraplength")) < 860, \
+    f"checklist wraplength {app.dash_checklist_label.cget('wraplength')} " \
+    "still wider than the 860px minimum window"
+assert app.dash_checklist_label.winfo_width() <= 860, \
+    "checklist label is wider than the minimum window"
+app.geometry("980x640")
+app.update()
+assert int(app.dash_checklist_label.cget("wraplength")) > 860, \
+    "checklist wraplength did not track the wider window"
+
+# v1.3 L7/L6 (GUI layer): Send refuses a campaign with no
+# sendable recipients, and one whose every message would be
+# only the placeholder fallback -- before any runner starts.
+_seen_warnings = []
+_real_showwarning = ss.messagebox.showwarning
+ss.messagebox.showwarning = lambda title, *a, **k: _seen_warnings.append(title)
+_empty_list = ss.new_list("Empty", [])
+app.store.data["lists"].append(_empty_list)
+_empty_campaign = ss.new_campaign(
+    "Empty", _empty_list["id"], app.store.data["templates"][0]["id"])
+app.store.data["campaigns"].append(_empty_campaign)
+_bare_list = ss.new_list("Bare", [{"phone": "+15551234567"}])
+app.store.data["lists"].append(_bare_list)
+_placeholder_template = ss.new_template("Bare", "{first_name}")
+app.store.data["templates"].append(_placeholder_template)
+_placeholder_campaign = ss.new_campaign(
+    "Bare", _bare_list["id"], _placeholder_template["id"])
+app.store.data["campaigns"].append(_placeholder_campaign)
+app.refresh_all()
+app.update()
+app._runner = None
+app.campaign_tree.selection_set(_empty_campaign["id"])
+app._send_campaign()
+assert _seen_warnings and _seen_warnings[-1] == "No recipients", \
+    f"empty-list campaign was not refused in the GUI: {_seen_warnings}"
+assert app._runner is None, "empty-list campaign started a runner"
+app.campaign_tree.selection_set(_placeholder_campaign["id"])
+app._send_campaign()
+assert _seen_warnings and _seen_warnings[-1] == "Nothing to send", \
+    f"placeholder-only campaign was not refused in the GUI: {_seen_warnings}"
+assert app._runner is None, "placeholder-only campaign started a runner"
+# Remove the probe campaigns/templates/list again so the
+# close check below still sees the seeded data only.
+app.store.data["campaigns"].remove(_empty_campaign)
+app.store.data["campaigns"].remove(_placeholder_campaign)
+app.store.data["templates"].remove(_placeholder_template)
+app.store.data["lists"].remove(_empty_list)
+app.store.data["lists"].remove(_bare_list)
+ss.messagebox.showwarning = _real_showwarning
+app.refresh_all()
+app.update()
+
+# v1.3 L11: restoring a Dark-themed backup must apply the
+# theme at once, not leave the window Light until restart.
+_dark_path = os.path.join(tmp, "dark_data.json")
+_dark_data = ss.default_data()
+_dark_data["settings"]["theme"] = "Dark"
+with open(_dark_path + ".bak", "w", encoding="utf-8") as fh:
+    json.dump(_dark_data, fh)
+with open(_dark_path, "w", encoding="utf-8") as fh:
+    fh.write("{not valid json")
+_real_askyesno2 = ss.messagebox.askyesno
+ss.messagebox.askyesno = lambda *a, **k: True  # restore, don't start fresh
+_dark_app = ss.App(store_path=_dark_path)
+_dark_app.update()
+assert _dark_app._theme == "Dark", "restored settings did not say Dark"
+assert _dark_app._theme_var.get() == "Dark", \
+    "theme picker still shows the old theme after restore"
+assert _dark_app.cget("background") == ss.THEMES["Dark"]["bg"], \
+    f"window stayed Light after restoring a Dark backup: " \
+    f"{_dark_app.cget('background')!r}"
+_dark_app.destroy()
+ss.messagebox.askyesno = _real_askyesno2
+
+# v1.3 L12: closing mid-send with a slow in-flight send must
+# not lose that send's record. The old close joined 5s, saved
+# and destroyed -- a 6s send was accepted but recorded
+# nowhere. Now the window hides until the runner calls back
+# with the result saved, then exits.
+import time as _time
+_slow_path = os.path.join(tmp, "slow_data.json")
+_slow_data = ss.default_data()
+_slow_account = ss.new_account(name="Slow Gateway", provider_type="twilio")
+_slow_account.update({"endpoint": "https://api.example.com/x",
+                      "api_key": "AC123", "api_secret": "tok",
+                      "sender_id": "+15550000000"})
+_slow_data["accounts"] = [_slow_account]
+_slow_list = ss.new_list("One", [{"phone": "+15551234567",
+                                  "first_name": "Sara"}])
+_slow_data["lists"] = [_slow_list]
+_slow_template = ss.new_template("Hi", "Hi {first_name}")
+_slow_data["templates"] = [_slow_template]
+_slow_data["campaigns"] = [ss.new_campaign(
+    "Slow", _slow_list["id"], _slow_template["id"])]
+with open(_slow_path, "w", encoding="utf-8") as fh:
+    json.dump(_slow_data, fh)
+_real_send2 = ss.send_via_http
+ss.send_via_http = lambda a, to, body, sid, timeout=15: (
+    _time.sleep(6),
+    {"status": "accepted", "provider_message_id": "SMslow",
+     "reason": "Accepted by the gateway", "account_id": a["id"],
+     "to": to, "segments": 1})[1]
+_slow_app = ss.App(store_path=_slow_path)
+_slow_app.update()
+_real_askyesno3 = ss.messagebox.askyesno
+ss.messagebox.askyesno = lambda title, *a, **k: True
+_slow_app.nb.select(4)
+_slow_app.update()
+_slow_app.campaign_tree.selection_set(
+    _slow_app.campaign_tree.get_children()[0])
+_slow_app._send_campaign()
+assert _slow_app._runner is not None, "slow campaign did not start"
+_time.sleep(0.5)  # let the worker thread reach the slow send
+_slow_app._on_close()
+assert _slow_app.winfo_exists(), "close destroyed the app mid-send"
+assert not _slow_app.winfo_ismapped(), \
+    "close neither destroyed nor hid the app mid-send"
+_deadline = _time.time() + 15
+def _slow_exists():
+    # winfo_exists raises TclError once the whole
+    # application has been destroyed; that means "gone".
+    try:
+        return bool(_slow_app.winfo_exists())
+    except Exception:
+        return False
+while _slow_exists() and _time.time() < _deadline:
+    _slow_app.update()
+    _time.sleep(0.1)
+assert not _slow_exists(), \
+    "app did not exit after the in-flight send finished"
+_reopened_slow = ss.Store(_slow_path)
+assert len(_reopened_slow.data["log"]) == 1, \
+    f"slow send left {len(_reopened_slow.data['log'])} log rows on disk, not 1"
+assert _reopened_slow.data["log"][0]["status"] == "accepted", \
+    "slow send was not recorded as accepted"
+assert _reopened_slow.data["log"][0]["provider_message_id"] == "SMslow", \
+    "slow send lost its provider message id"
+ss.messagebox.askyesno = _real_askyesno3
+ss.send_via_http = _real_send2
+try:
+    _slow_app.destroy()
+except Exception:
+    pass
+
 # Closing saves the data file intact.
 app._on_close()
 reopened = ss.Store()
