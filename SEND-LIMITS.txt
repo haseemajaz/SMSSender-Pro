@@ -42,3 +42,10 @@ The send log keeps only the newest 2,000 rows (see
 SETTINGS.txt): older rows are dropped on load and as new
 sends arrive, and Reports says so where the totals are
 shown.
+
+A campaign that stops at a cap is recorded "stopped", not
+"done" (v1.4), and one with an empty template is recorded
+"failed". A campaign that sent nothing because no account
+could send is still recorded as before. Closing the app
+while the save fails warns and stays open instead of
+destroying silently (v1.4).

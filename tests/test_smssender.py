@@ -1284,7 +1284,7 @@ class ReportTests(unittest.TestCase):
 
 class MiscTests(unittest.TestCase):
     def test_app_version(self):
-        self.assertEqual(ss.APP_VERSION, "1.3.0")
+        self.assertEqual(ss.APP_VERSION, "1.4.0")
         self.assertEqual(ss.SCHEMA_VERSION, 1)
 
     def test_copyright(self):
@@ -1297,7 +1297,7 @@ class MiscTests(unittest.TestCase):
         with contextlib.redirect_stdout(output):
             code = ss.main(["--version"])
         self.assertEqual(code, 0)
-        self.assertIn("1.3.0", output.getvalue())
+        self.assertIn("1.4.0", output.getvalue())
 
     def test_cli_help(self):
         import contextlib
@@ -2245,6 +2245,258 @@ class V13ReportTests(unittest.TestCase):
         line = ss.report_row_line(rows["by_day"]["2026-12-26"])
         self.assertIn("other 1", line)
         self.assertIn("segments 3", line)
+
+
+class V14SettingsTests(unittest.TestCase):
+    def test_global_sender_id_bang_refused(self):
+        # v1.4 M2: the global sender ID accepted anything up
+        # to 11 chars, while validate_account refuses exactly
+        # these values -- and the global value wins for every
+        # send, so one bad value got every send refused.
+        value, valid, _clamped = ss.coerce_setting("sender_id", "!!!")
+        self.assertFalse(valid)
+        self.assertEqual(value, ss.DEFAULT_SETTINGS["sender_id"])
+
+    def test_global_sender_id_space_and_emoji_refused(self):
+        for bad in ("hello world", "🎉🎉", "a-b", "", "TOOLONGSENDERID"):
+            _value, valid, _clamped = ss.coerce_setting("sender_id", bad)
+            self.assertFalse(valid, f"{bad!r} was accepted as a sender ID")
+
+    def test_global_sender_id_alphanumeric_and_e164_ok(self):
+        for good in ("Tetra", "SMSSender", "A1", "+15551234567"):
+            value, valid, _clamped = ss.coerce_setting("sender_id", good)
+            self.assertTrue(valid, f"{good!r} was refused as a sender ID")
+            self.assertEqual(value, good)
+
+
+class V14StoreTests(unittest.TestCase):
+    def _payload(self, **overrides):
+        data = ss.default_data()
+        data.update(overrides)
+        return data
+
+    def test_string_enabled_refused_at_load(self):
+        # v1.4 L4: "enabled": "false" is truthy, so a
+        # hand-edited file disabling an account with the
+        # string silently ENABLED it instead.
+        account = _account(enabled="false")
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(accounts=[account]))
+        self.assertIn("enabled", str(ctx.exception))
+
+    def test_string_smpp_tls_and_bool_port_refused_at_load(self):
+        account = _account(provider_type="smpp", smpp_tls="yes")
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(accounts=[account]))
+        self.assertIn("smpp_tls", str(ctx.exception))
+        account = _account(provider_type="smpp", smpp_port=True)
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(accounts=[account]))
+        self.assertIn("smpp_port", str(ctx.exception))
+        account = _account(provider_type="smpp", smpp_port=2775.0)
+        with self.assertRaises(ValueError):
+            ss.validate_data_payload(self._payload(accounts=[account]))
+
+    def test_bool_enabled_and_int_port_load(self):
+        account = _account(enabled=False)
+        self.assertTrue(ss.validate_data_payload(
+            self._payload(accounts=[account])))
+        account = _account(provider_type="smpp", smpp_port=2775)
+        self.assertTrue(ss.validate_data_payload(
+            self._payload(accounts=[account])))
+
+    def test_duplicate_list_names_refused_at_load(self):
+        # v1.4 L8: campaign creation looks lists up BY NAME
+        # (first match wins), so two lists named "Friends"
+        # silently bound the wrong one.
+        lists = [ss.new_list("Friends", []), ss.new_list("friends", [])]
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(lists=lists))
+        self.assertIn("duplicate list name", str(ctx.exception))
+
+    def test_duplicate_template_names_refused_at_load(self):
+        templates = [ss.new_template("Welcome", "Hi"),
+                     ss.new_template("WELCOME", "Hello")]
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(templates=templates))
+        self.assertIn("duplicate template name", str(ctx.exception))
+
+    def test_int_counts_date_and_month_refused_at_load(self):
+        # v1.4 I1: an int date/month never matches count_for's
+        # string period, so the segments vanished silently.
+        counts = [{"account_id": "a", "date": 20261231,
+                   "month": "2026-12", "segments": 5}]
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(counts=counts))
+        self.assertIn("date", str(ctx.exception))
+        counts = [{"account_id": "a", "date": "2026-12-31",
+                   "month": 202612, "segments": 5}]
+        with self.assertRaises(ValueError) as ctx:
+            ss.validate_data_payload(self._payload(counts=counts))
+        self.assertIn("month", str(ctx.exception))
+
+    def test_duplicate_json_keys_refused_at_load(self):
+        # v1.4 I5: json.loads is silently last-wins for a
+        # duplicate key, so one value was discarded unseen.
+        tmp = tempfile.mkdtemp()
+        path = os.path.join(tmp, "smssender_data.json")
+        with open(path, "w", encoding="utf-8") as fh:
+            fh.write('{"schema_version": 1, "schema_version": 1, '
+                     '"settings": {}, "accounts": []}')
+        store = ss.Store(path, raise_on_error=False)
+        self.assertTrue(store.load_error)
+        self.assertIn("duplicate key", store.load_error)
+
+
+class V14GatewayTests(unittest.TestCase):
+    def test_error_detail_flattens_list_message(self):
+        # v1.4 L6: a list-valued "message" was dropped, so a
+        # provider failure showed no detail at all.
+        self.assertEqual(
+            ss._error_detail({"message": ["bad number", "retry"]}),
+            "bad number; retry")
+        self.assertEqual(
+            ss._error_detail({"message": [{"code": 1}]}),
+            "provider code 1")
+
+    def test_send_via_http_no_endpoint_returns_failed_not_raise(self):
+        # v1.4 I2: build_payload raises ValueError for a
+        # missing endpoint; a direct caller saw a raw raise.
+        account = _account(endpoint="")
+        result = ss.send_via_http(account, "+15551234567", "Hi")
+        self.assertEqual(result["status"], "failed")
+        self.assertIn("endpoint", result["reason"])
+
+    def test_read_capped_no_arg_read_with_big_content_length(self):
+        # v1.4 I7: a no-arg read() response used to be read in
+        # full before the 1 MB cap refused it. With a
+        # Content-Length over the cap, refuse without reading.
+        class BigResponse:
+            def __init__(self):
+                self.read_called = False
+                self.headers = {"Content-Length": str(2 * 1024 * 1024)}
+
+            def read(self):
+                self.read_called = True
+                return b"x" * (2 * 1024 * 1024)
+
+        response = BigResponse()
+        _text, too_large = ss._read_capped(response)
+        self.assertTrue(too_large)
+        self.assertFalse(response.read_called,
+                         "over-cap body was read before refusing it")
+
+    def test_read_capped_no_arg_read_small_body_works(self):
+        class SmallResponse:
+            def __init__(self):
+                self.headers = {"Content-Length": "5"}
+
+            def read(self):
+                return b"hello"
+
+        text, too_large = ss._read_capped(SmallResponse())
+        self.assertFalse(too_large)
+        self.assertEqual(text, "hello")
+
+
+class V14RunnerTests(unittest.TestCase):
+    def _runner(self, contacts, template_text, accounts=None, sender=None,
+                counts=None):
+        campaign = ss.new_campaign("T", "l", "t")
+        done = []
+        runner = ss.CampaignRunner(
+            campaign, contacts, template_text,
+            accounts if accounts is not None else [_account()],
+            counts if counts is not None else [],
+            dict(ss.DEFAULT_SETTINGS), [],
+            sender=sender or (lambda *a: {"status": "accepted"}))
+        runner.on_done = lambda results: done.append(results)
+        return campaign, runner, done
+
+    def test_empty_template_campaign_fails_honestly(self):
+        # v1.4 L5: an empty template ended "done" with one
+        # skipped result per recipient, contradicting the v1.3
+        # L7 rationale that an empty list fails honestly.
+        campaign, runner, done = self._runner(
+            [{"phone": "+15551234567"}], "   ")
+        runner._run()
+        self.assertEqual(campaign["status"], "failed")
+        self.assertIn("Empty message", campaign.get("error", ""))
+        self.assertEqual(len(done), 1)
+
+    def test_cap_stop_campaign_is_stopped_not_done(self):
+        # v1.4 L5: a campaign that sent 1 of 5 before the cap
+        # was recorded "done" -- completed -- with the rest
+        # skipped.
+        def sender(account, to, body, sid):
+            return {"status": "accepted", "provider_message_id": "SM1",
+                    "reason": "ok", "account_id": account["id"],
+                    "to": to, "segments": 1}
+        account = _account(daily_cap=1)
+        contacts = [{"phone": f"+1555000000{i}"} for i in range(5)]
+        campaign, runner, done = self._runner(
+            contacts, "Hi", accounts=[account], sender=sender)
+        runner._run()
+        self.assertEqual(campaign["status"], "stopped")
+        self.assertEqual([r["status"] for r in runner.results],
+                         ["accepted", "skipped", "skipped", "skipped",
+                          "skipped"])
+        self.assertEqual(len(done), 1)
+
+    def test_no_usable_account_stays_done(self):
+        # A generic "no usable account" stop is not a cap
+        # stop (v1.4 L5): the run is recorded as before.
+        account = _account(name=123)
+        campaign, runner, done = self._runner(
+            [{"phone": "+15551234567", "first_name": "Sara"}], "Hi",
+            accounts=[account],
+            sender=lambda *a: {"status": "accepted"})
+        runner._run()
+        self.assertEqual(campaign["status"], "done")
+        self.assertEqual([r["status"] for r in runner.results], ["skipped"])
+
+
+class V14ContactsTests(unittest.TestCase):
+    def test_phone_number_header_recognised(self):
+        # v1.4 L3: "Phone Number" was not recognised, so the
+        # header row itself counted as an invalid row and
+        # first_name was never mapped.
+        text = ("Name,Phone Number\nSara,+15551234567\n"
+                "Bob,+15559876543\n")
+        contacts, invalid, _dupes, _notes = ss.parse_contacts_csv(text)
+        self.assertEqual(len(contacts), 2)
+        self.assertEqual(invalid, 0)
+        self.assertEqual(contacts[0]["first_name"], "Sara")
+        self.assertEqual(contacts[1]["first_name"], "Bob")
+
+    def test_spaced_and_concatenated_phone_headers(self):
+        for header in ("Mobile Number", "Contact Number", "PhoneNumber",
+                       "phone_number", "PHONE NUMBER"):
+            text = f"{header},first_name\n+15551234567,Sara\n"
+            contacts, invalid, _d, _n = ss.parse_contacts_csv(text)
+            self.assertEqual(len(contacts), 1, f"header {header!r} failed")
+            self.assertEqual(invalid, 0, f"header {header!r} counted invalid")
+
+    def test_name_column_maps_to_first_name(self):
+        # v1.4 I9: a "Name" column landed as the extra field
+        # `name`, so {first_name} rendered [missing].
+        contacts, _i, _d, _n = ss.parse_contacts_csv(
+            "Name,phone\nSara,+15551234567\n")
+        self.assertEqual(contacts[0]["first_name"], "Sara")
+        self.assertNotIn("name", contacts[0])
+        rendered, missing = ss.render_template(
+            "Hi {first_name}", contacts[0])
+        self.assertEqual(rendered, "Hi Sara")
+        self.assertEqual(missing, [])
+
+    def test_duplicate_header_without_phone_column_refused(self):
+        # v1.4 I8: with no phone column the duplicate check
+        # was skipped entirely and the rows just failed as
+        # invalid numbers.
+        contacts, _i, _d, notes = ss.parse_contacts_csv(
+            "first_name,first_name\nSara,Bo\n")
+        self.assertEqual(contacts, [])
+        self.assertTrue(any("Duplicate" in n for n in notes))
 
 
 if __name__ == "__main__":

@@ -432,10 +432,46 @@ assert int(app.dash_checklist_label.cget("wraplength")) < 860, \
     "still wider than the 860px minimum window"
 assert app.dash_checklist_label.winfo_width() <= 860, \
     "checklist label is wider than the minimum window"
+# v1.4 L1: the Dashboard "Caps:" line had the same defect --
+# a long account name ran it off the right edge at 900x600.
+# It tracks the window width like the checklist now.
+assert int(app.dash_caps_label.cget("wraplength")) < 860, \
+    f"caps wraplength {app.dash_caps_label.cget('wraplength')} " \
+    "still wider than the 860px minimum window"
+assert app.dash_caps_label.winfo_width() <= 860, \
+    "caps label is wider than the minimum window"
 app.geometry("980x640")
 app.update()
 assert int(app.dash_checklist_label.cget("wraplength")) > 860, \
     "checklist wraplength did not track the wider window"
+assert int(app.dash_caps_label.cget("wraplength")) > 860, \
+    "caps wraplength did not track the wider window"
+
+# v1.4 L2: the Dashboard per-day summary must agree with
+# Reports -- it used to omit queued and "other" rows.
+_today = ss.datetime.now().strftime("%Y-%m-%d")
+app.store.data["log"].append(ss._log_row(
+    "+15550001111", "queued", "Queued",
+    account_id=account["id"], campaign="Launch", segments=1,
+    provider_message_id=None))
+app.store.data["log"].append(ss._log_row(
+    "+15550002222", "delivered", "Delivered by the provider",
+    account_id=account["id"], campaign="Launch", segments=1,
+    provider_message_id="SM2"))
+app.refresh_all()
+app.update()
+_dash_day = [line for line in
+             app.dash_stats_text.get("1.0", "end").splitlines()
+             if line.startswith(_today)]
+assert _dash_day and "queued 1" in _dash_day[0], \
+    f"Dashboard day line omits queued rows: {_dash_day}"
+assert _dash_day and "other 1" in _dash_day[0], \
+    f"Dashboard day line omits 'other' rows: {_dash_day}"
+assert "queued 1" in app.report_text.get("1.0", "end"), \
+    "Reports lost the queued row"
+app.store.data["log"] = app.store.data["log"][:1]
+app.refresh_all()
+app.update()
 
 # v1.3 L7/L6 (GUI layer): Send refuses a campaign with no
 # sendable recipients, and one whose every message would be
@@ -484,6 +520,14 @@ app.update()
 _dark_path = os.path.join(tmp, "dark_data.json")
 _dark_data = ss.default_data()
 _dark_data["settings"]["theme"] = "Dark"
+# v1.4 M1: the restore must sync the Settings entries too,
+# not only the theme picker -- the entries used to keep
+# showing the pre-restore defaults, and saving then silently
+# overwrote the restored settings with those defaults.
+_dark_data["settings"]["http_timeout"] = 30
+_dark_data["settings"]["global_daily_cap"] = 500
+_dark_data["settings"]["sender_id"] = "Tetra"
+_dark_data["settings"]["dry_run_default"] = False
 with open(_dark_path + ".bak", "w", encoding="utf-8") as fh:
     json.dump(_dark_data, fh)
 with open(_dark_path, "w", encoding="utf-8") as fh:
@@ -498,6 +542,24 @@ assert _dark_app._theme_var.get() == "Dark", \
 assert _dark_app.cget("background") == ss.THEMES["Dark"]["bg"], \
     f"window stayed Light after restoring a Dark backup: " \
     f"{_dark_app.cget('background')!r}"
+assert _dark_app._setting_vars["http_timeout"].get() == "30", \
+    "http_timeout entry still shows the pre-restore default after restore"
+assert _dark_app._setting_vars["global_daily_cap"].get() == "500", \
+    "global_daily_cap entry still shows the pre-restore default after restore"
+assert _dark_app._setting_vars["sender_id"].get() == "Tetra", \
+    "sender_id entry still shows the pre-restore default after restore"
+assert _dark_app._dry_run_var.get() is False, \
+    "dry-run checkbox still shows the pre-restore default after restore"
+# Saving after a restore must keep the restored values, not
+# write the stale defaults over them.
+ss.messagebox.showinfo = lambda *a, **k: None
+_dark_app._save_settings()
+assert _dark_app.settings["http_timeout"] == 30, \
+    "save after restore overwrote http_timeout with the stale default"
+assert _dark_app.settings["sender_id"] == "Tetra", \
+    "save after restore overwrote sender_id with the stale default"
+assert _dark_app.settings["dry_run_default"] is False, \
+    "save after restore overwrote dry_run_default with the stale default"
 _dark_app.destroy()
 ss.messagebox.askyesno = _real_askyesno2
 
@@ -570,6 +632,32 @@ try:
     _slow_app.destroy()
 except Exception:
     pass
+
+# v1.4 L7: closing while the save fails must warn, not
+# destroy silently with the in-memory results and log rows
+# gone and no message. The old close swallowed the error
+# with a bare `except: pass`.
+_seen_close_warnings = []
+_real_showwarning2 = ss.messagebox.showwarning
+ss.messagebox.showwarning = lambda title, text, *a, **k: \
+    _seen_close_warnings.append((title, text))
+_real_store_save = app.store.save
+
+
+def _failing_save(*a, **k):
+    raise OSError("disk full (simulated)")
+
+
+app.store.save = _failing_save
+app._on_close()
+assert _seen_close_warnings, \
+    "close-time save failure showed no warning"
+assert "Could not save data" in _seen_close_warnings[0][0], \
+    f"close warning has the wrong title: {_seen_close_warnings[0][0]!r}"
+assert app.winfo_exists(), \
+    "close destroyed the app even though the save failed"
+app.store.save = _real_store_save
+ss.messagebox.showwarning = _real_showwarning2
 
 # Closing saves the data file intact.
 app._on_close()

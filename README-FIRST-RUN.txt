@@ -1,4 +1,4 @@
-SMSSender Pro v1.3.0 - First Run
+SMSSender Pro v1.4.0 - First Run
 ================================
 Copyright (c) 2026 Tetra Technology. Licensed under the Apache License, Version 2.0.
 

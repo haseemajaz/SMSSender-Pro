@@ -42,7 +42,12 @@ per_minute_limit      Max sends started per minute (default 30,
 http_timeout          Per-send HTTP timeout, seconds (default 15,
                       range 1-120).
 sender_id             Default sender ID shown on messages
-                      (default SMSSender, max 11 characters).
+                      (default SMSSender). Must be 1-11
+                      letters/digits, or a valid E.164 number
+                      (v1.4) -- the old rule took any 1-11
+                      characters, and the global value
+                      overrides every account's sender ID, so
+                      one bad value got every send refused.
 theme                 Light or Dark.
 dry_run_default       When on (default), Send campaign shows the
                       dry-run estimate first and only sends after
@@ -85,8 +90,11 @@ Restore data: if the data file is corrupt, the app offers at
 startup to restore from a backup or start fresh -- no raw
 traceback, and you are never locked out. The restore tries
 smssender_data.json.bak first (the newest known-good state),
-then the newest file in backups/. You can still restore
-by hand: close the app, copy a backup over
+then the newest file in backups/. Restoring applies the
+backup's theme at once and syncs the Settings entries and
+dry-run checkbox from the restored settings (v1.4), so
+saving after a restore keeps the restored values. You can
+still restore by hand: close the app, copy a backup over
 smssender_data.json, and reopen. A backup from a newer app
 version is refused on load.
 

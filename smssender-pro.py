@@ -80,7 +80,7 @@ APP_NAME = "SMSSender Pro"
 APP_COPYRIGHT = ("Copyright (c) 2026 Tetra Technology. Licensed under "
                  "the Apache License, Version 2.0.")
 APP_OWNER = "Tetra Technology"
-APP_VERSION = "1.3.0"
+APP_VERSION = "1.4.0"
 SCHEMA_VERSION = 1
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 DATA_FILE = os.path.join(BASE_DIR, "smssender_data.json")
@@ -234,8 +234,19 @@ def coerce_setting(key, value):
             return str(value), True, False
         return default, False, False
     if kind == "sender_id":
-        if isinstance(value, str) and 1 <= len(value.strip()) <= 11:
-            return value.strip(), True, False
+        # The global sender ID used to accept any 1-11
+        # characters, including "!!!" and emoji (v1.4 M2) --
+        # while validate_account refuses exactly those values
+        # for a per-account sender ID. And the global value
+        # wins for every send (build_payload uses sender_id
+        # first), so one bad global value got every send
+        # refused by the provider. Apply the same rule here:
+        # 1-11 letters/digits, or a valid E.164 number.
+        if isinstance(value, str):
+            text = value.strip()
+            if (re.fullmatch(r"[A-Za-z0-9]{1,11}", text)
+                    or re.fullmatch(r"\+[0-9]{7,15}", text)):
+                return text, True, False
         return default, False, False
     if kind == "int":
         if isinstance(value, bool):
@@ -348,6 +359,15 @@ def validate_data_payload(raw):
             raise ValueError(
                 f"counts entry has 'account_id' that is not text: "
                 f"{entry.get('account_id')!r}")
+        # An int date/month never matches count_for's string
+        # period, so the segments vanish silently (v1.4 I1) --
+        # the same family as the int account_id above.
+        for key in ("date", "month"):
+            if key in entry and not isinstance(entry[key], str):
+                raise ValueError(
+                    f"counts entry for account "
+                    f"{entry.get('account_id', '')!r} has '{key}' "
+                    f"that is not text: {entry.get(key)!r}")
     for row in raw.get("log", []) or []:
         if not _is_whole_number(row.get("segments", 0)):
             raise ValueError(
@@ -377,6 +397,43 @@ def validate_data_payload(raw):
                 raise ValueError(
                     f"account '{account.get('name', '')}' has '{key}' "
                     f"that is not text: {account[key]!r}")
+        # A string "enabled": "false" is truthy, so a
+        # hand-edited file disabling an account with the
+        # string silently ENABLED it instead (v1.4 L4); the
+        # same holds for smpp_tls ("yes" is truthy) and
+        # smpp_port: true (int(True) is 1). Refuse the
+        # wrong types at load, the way caps are refused.
+        for key in ("enabled", "smpp_tls"):
+            if key in account and not isinstance(account[key], bool):
+                raise ValueError(
+                    f"account '{account.get('name', '')}' has '{key}' "
+                    f"that is not true/false: {account[key]!r}")
+        if "smpp_port" in account and (
+                not isinstance(account["smpp_port"], int)
+                or isinstance(account["smpp_port"], bool)):
+            raise ValueError(
+                f"account '{account.get('name', '')}' has 'smpp_port' "
+                f"that is not a whole number: {account['smpp_port']!r}")
+    # Duplicate list / template names are refused at load
+    # (v1.4 L8): the GUI enforces uniqueness, but campaign
+    # creation looks lists and templates up BY NAME (first
+    # match wins), so a hand-edited file with two lists named
+    # "Friends" silently bound the wrong one. Case-insensitive,
+    # as the GUI does.
+    for key, label in (("lists", "list"), ("templates", "template")):
+        seen_names = set()
+        for item in raw.get(key, []) or []:
+            name = item.get("name", "")
+            if not isinstance(name, str):
+                continue
+            lowered = name.strip().lower()
+            if not lowered:
+                continue
+            if lowered in seen_names:
+                raise ValueError(
+                    f"duplicate {label} name: {name!r} -- list and "
+                    f"template names must be unique")
+            seen_names.add(lowered)
     for template in raw.get("templates", []) or []:
         if "text" in template and not isinstance(template["text"], str):
             raise ValueError(
@@ -869,6 +926,22 @@ def build_payload(account, to_number, body, sender_id=""):
     raise ValueError(f"Unknown provider type: {ptype!r}.")
 
 
+def _flatten_error_list(value):
+    """Flatten a list-valued error/message to one human string.
+
+    A list of strings and dicts (each flattened recursively)
+    joins with "; ". Returns "" when nothing readable is in it."""
+    parts = []
+    for item in value:
+        if isinstance(item, str) and item:
+            parts.append(item)
+        elif isinstance(item, dict):
+            detail = _error_detail(item)
+            if detail:
+                parts.append(detail)
+    return "; ".join(parts)
+
+
 def _error_detail(parsed):
     """Flatten a provider error body to one human string.
 
@@ -882,6 +955,14 @@ def _error_detail(parsed):
             return value
         if isinstance(value, dict):
             return _error_detail(value)
+        # A list-valued message used to be dropped silently
+        # (v1.4 L6): a 4xx whose body carries its message as
+        # a list rendered as the bare refusal with no provider
+        # detail at all. Flatten it like the error list below.
+        if isinstance(value, list):
+            flattened = _flatten_error_list(value)
+            if flattened:
+                return flattened
     error = parsed.get("error")
     if isinstance(error, str) and error:
         return error
@@ -890,16 +971,9 @@ def _error_detail(parsed):
     # An error LIST used to be dropped silently (v1.3 I5):
     # flatten its readable items instead.
     if isinstance(error, list):
-        parts = []
-        for item in error:
-            if isinstance(item, str) and item:
-                parts.append(item)
-            elif isinstance(item, dict):
-                detail = _error_detail(item)
-                if detail:
-                    parts.append(detail)
-        if parts:
-            return "; ".join(parts)
+        flattened = _flatten_error_list(error)
+        if flattened:
+            return flattened
     code = parsed.get("code")
     if isinstance(code, dict):
         # A dict code used to render as a raw Python dict
@@ -1072,6 +1146,28 @@ def _read_capped(response, limit=MAX_RESPONSE_BYTES):
     try:
         raw = response.read(limit + 1)
     except TypeError:
+        # Bound the fallback (v1.4 I7): the 1 MB cap used to
+        # hold only as a *result* here -- the whole body was
+        # read into memory first. Refuse without reading when
+        # the size is knowable up front (a Content-Length
+        # header, or a .length attribute, over the cap). When
+        # the size is not knowable the body must be read in
+        # full -- but it is still refused as too_large when it
+        # is over the cap.
+        known = None
+        headers = getattr(response, "headers", None)
+        if headers is not None:
+            try:
+                known = headers.get("Content-Length")
+            except Exception:
+                known = None
+        if known is None:
+            known = getattr(response, "length", None)
+        try:
+            if known is not None and int(known) > limit:
+                return "", True
+        except (TypeError, ValueError):
+            pass
         raw = response.read()
     if isinstance(raw, bytes) and len(raw) > limit:
         return "", True
@@ -1095,7 +1191,19 @@ def send_via_http(account, to_number, body, sender_id="", timeout=15,
                           "use an HTTP gateway account to send.",
                 "account_id": account.get("id"), "to": to_number,
                 "segments": segments}
-    url, headers, payload = build_payload(account, to_number, body, sender_id)
+    # build_payload raises ValueError for a missing endpoint
+    # or an unknown provider type (v1.4 I2): it used to be
+    # called outside the try, so a direct caller saw a raw
+    # raise instead of an honest result dict. The runner
+    # caught it, so the GUI path was safe -- return the
+    # honest result here instead.
+    try:
+        url, headers, payload = build_payload(account, to_number, body, sender_id)
+    except ValueError as exc:
+        return {"status": "failed", "provider_message_id": None,
+                "reason": str(exc),
+                "account_id": account.get("id"), "to": to_number,
+                "segments": segments}
     opener = urlopen or urllib.request.urlopen
     request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
     try:
@@ -1422,7 +1530,8 @@ def new_list(name, contacts):
 
 def parse_contacts_csv(text, default_country_code="1"):
     """Parse CSV text. The phone column is found by header
-    (phone, mobile, number, msisdn, telephone) or, without a
+    (phone, mobile, number, msisdn, telephone, phone number,
+    mobile number, contact number, phonenumber) or, without a
     header, the column with the most +-prefixed/digit cells.
     Returns (contacts, invalid_rows, duplicates_removed, notes).
     Delimiters , ; and tab are recognised."""
@@ -1438,30 +1547,78 @@ def parse_contacts_csv(text, default_country_code="1"):
     rows = [row for row in reader if any(cell.strip() for cell in row)]
     if not rows:
         return [], 0, 0, ["The file has no rows."]
-    header = [cell.strip().lower() for cell in rows[0]]
+    # Headers are matched after stripping spaces and
+    # underscores (v1.4 L3): "Phone Number", "Mobile Number",
+    # "Contact Number" and "PhoneNumber" are the common
+    # real-world variants, and none of them matched the exact
+    # list before -- so the import fell back to the no-header
+    # heuristic, the header row itself counted as an invalid
+    # row, and first_name was never mapped.
+    def _norm_header(cell):
+        return cell.strip().lower().replace(" ", "").replace("_", "")
+
+    header = [_norm_header(cell) for cell in rows[0]]
     phone_idx = None
-    for candidate in ("phone", "mobile", "number", "msisdn", "telephone", "phone_number"):
+    for candidate in ("phone", "mobile", "number", "msisdn", "telephone",
+                      "phonenumber", "mobilenumber", "contactnumber"):
         if candidate in header:
             phone_idx = header.index(candidate)
             break
-    if phone_idx is not None:
+    has_header = phone_idx is not None
+    if not has_header:
+        # A header row with no phone column (e.g.
+        # first_name,first_name) used to be treated as data:
+        # the duplicate check was skipped and the header row
+        # itself failed as an invalid number (v1.4 I8). A
+        # first row holding a known field name, with no cell
+        # that looks like a phone number, is a header, not data.
+        known_fields = ("firstname", "lastname", "name", "email",
+                        "address", "city", "notes", "postcode", "zip")
+        first_row_looks_like_phones = any(
+            re.match(r"^\+?[0-9][0-9\s\-().]{5,}$", cell.strip())
+            for cell in rows[0])
+        if not first_row_looks_like_phones and any(
+                name in known_fields for name in header if name):
+            has_header = True
+    if has_header:
         # A duplicate header used to silently overwrite the
         # phone: with "phone,phone,first_name" the second phone
         # column won and a wrong number was imported with
-        # invalid = 0 (v1.3 L9). Refuse the file instead.
+        # invalid = 0 (v1.3 L9). Refuse the file instead. The
+        # check runs for any header now, not only when a phone
+        # column was found (v1.4 I8).
         seen_names = [name for name in header if name]
         dupes = sorted({name for name in seen_names
                         if seen_names.count(name) > 1})
         if dupes:
+            # Report the duplicates in the spelling the file
+            # actually uses ("first_name", not the normalised
+            # "firstname" the match runs on).
+            original = {}
+            for cell in rows[0]:
+                key = _norm_header(cell)
+                if key and key not in original:
+                    original[key] = cell.strip()
+            shown = sorted({original.get(name, name) for name in dupes})
             return [], 0, 0, [
-                "Duplicate column header(s): " + ", ".join(dupes) +
+                "Duplicate column header(s): " + ", ".join(shown) +
                 " -- the file was not imported."]
-    data_rows = rows
-    field_names = []
-    if phone_idx is not None:
         data_rows = rows[1:]
         field_names = header
+        if phone_idx is None:
+            # Header without a phone column: find the phone
+            # column among the data rows, as in the no-header
+            # path below.
+            best_idx, best_score = 0, -1
+            for idx in range(len(rows[0])):
+                score = sum(1 for row in data_rows
+                            if len(row) > idx and re.match(r"^\+?[0-9][0-9\s\-().]{5,}$",
+                                                           row[idx].strip()))
+                if score > best_score:
+                    best_idx, best_score = idx, score
+            phone_idx = best_idx
     else:
+        data_rows = rows
         # No header: pick the column with the most phone-like cells.
         best_idx, best_score = 0, -1
         for idx in range(len(rows[0])):
@@ -1472,8 +1629,17 @@ def parse_contacts_csv(text, default_country_code="1"):
                 best_idx, best_score = idx, score
         phone_idx = best_idx
         field_names = [f"col{i}" for i in range(len(rows[0]))]
-    first_idx = field_names.index("first_name") if "first_name" in field_names else None
-    last_idx = field_names.index("last_name") if "last_name" in field_names else None
+    # A "Name" column is a first name (v1.4 I9): it used to
+    # land as the extra field `name`, so {first_name} rendered
+    # [missing] for such contacts. Prefer an explicit
+    # first_name column when both exist.
+    if "firstname" in field_names:
+        first_idx = field_names.index("firstname")
+    elif "name" in field_names:
+        first_idx = field_names.index("name")
+    else:
+        first_idx = None
+    last_idx = field_names.index("lastname") if "lastname" in field_names else None
     contacts = []
     invalid = 0
     for row in data_rows:
@@ -1740,6 +1906,21 @@ def dry_run_estimate(contacts, template_text, blacklist,
     }
 
 
+def _is_cap_reason(reason):
+    """True when a rotator/check_caps reason names a cap.
+
+    next_account returns (None, reason) both when every
+    account is capped and when no account is usable at all
+    (disabled, unconfigured, SMPP-only) -- only the first is
+    a cap stop (v1.4 L5). Cap reasons carry their cap's name
+    as a prefix; the generic reason starts with
+    "no usable account".
+    """
+    return isinstance(reason, str) and reason.startswith(
+        ("daily_cap:", "monthly_cap:", "global_daily_cap:",
+         "rate_limit:"))
+
+
 class CampaignRunner:
     """Runs a campaign on a worker thread with pause/resume/
     cancel. `sender` is a callable (account, to, body, sender_id)
@@ -1771,6 +1952,10 @@ class CampaignRunner:
         # restart (v1.1 L6). A fresh list keeps tests isolated.
         self.recent_timestamps = recent_timestamps if recent_timestamps is not None else []
         self._rotator = Rotator(accounts, start_index=start_index)
+        # Set when the run stopped at a cap (v1.4 L5): the
+        # campaign did not complete its list, so it must not
+        # be recorded "done".
+        self._cap_stopped = False
 
     def start(self):
         if self._thread is not None:
@@ -1842,7 +2027,11 @@ class CampaignRunner:
             return
         # An empty template is refused before anything is
         # attempted (v1.1 L14): every recipient would otherwise
-        # get one provider-rejected failed row each.
+        # get one provider-rejected failed row each. It is a
+        # failure, not a completion (v1.4 L5): the old code
+        # recorded it "done" with one skipped result per
+        # recipient, contradicting the v1.3 L7 rationale that
+        # an empty list fails honestly.
         if not (self.template_text or "").strip():
             for contact in self.contacts:
                 result = {"phone": contact.get("phone", ""), "status": "skipped",
@@ -1853,7 +2042,9 @@ class CampaignRunner:
                 self.results.append(result)
                 if self.on_result:
                     self.on_result(result)
-            self.campaign["status"] = "done"
+            self.campaign["status"] = "failed"
+            self.campaign["error"] = ("Empty message -- the template text "
+                                      "is empty, nothing was sent.")
             self.campaign["results"] = list(self.results)
             if self.on_done:
                 self.on_done(self.results)
@@ -1932,6 +2123,12 @@ class CampaignRunner:
                 self.counts, self.settings, segments=segments,
                 recent_timestamps=self.recent_timestamps)
             if account is None:
+                # A cap stop (v1.4 L5): the campaign sent
+                # fewer than its list, so it is "stopped", not
+                # "done". A generic "no usable account" is not
+                # a cap stop -- the run is recorded as before.
+                if _is_cap_reason(cap_reason):
+                    self._cap_stopped = True
                 self._skip_remaining(
                     sendable[index:],
                     f"Stopped at cap: {cap_reason}")
@@ -1940,6 +2137,7 @@ class CampaignRunner:
                                     segments=segments,
                                     recent_timestamps=self.recent_timestamps)
             if not ok:
+                self._cap_stopped = True
                 self._skip_remaining(
                     sendable[index:],
                     f"Stopped at cap: {reason}")
@@ -1973,7 +2171,16 @@ class CampaignRunner:
             self.results.append(result)
             if self.on_result:
                 self.on_result(result)
-        self.campaign["status"] = "cancelled" if self._stop.is_set() else "done"
+        # A campaign that stopped at a cap sent fewer than
+        # its list (v1.4 L5): "done" overclaims completion.
+        # Cancelled still wins over stopped -- the user ended
+        # the run, whatever the cap state was.
+        if self._stop.is_set():
+            self.campaign["status"] = "cancelled"
+        elif self._cap_stopped:
+            self.campaign["status"] = "stopped"
+        else:
+            self.campaign["status"] = "done"
         self.campaign["results"] = list(self.results)
         if self.on_done:
             self.on_done(self.results)
@@ -1991,6 +2198,21 @@ def csv_safe(value):
     if stripped and stripped[0] in ("=", "+", "-", "@"):
         return "'" + text
     return text
+
+
+def _object_no_duplicate_keys(pairs):
+    """object_pairs_hook for json.load: a duplicate key in a
+    JSON object is silently last-wins by default (v1.4 I5),
+    so a hand-edited file with the same key twice would load
+    with one value silently discarded. Refuse it instead."""
+    obj = {}
+    for key, value in pairs:
+        if key in obj:
+            raise ValueError(
+                f"Data file has a duplicate key {key!r} -- JSON "
+                "objects must not repeat a key.")
+        obj[key] = value
+    return obj
 
 
 class Store:
@@ -2066,7 +2288,7 @@ class Store:
             return self.data
         try:
             with open(self.path, encoding="utf-8") as fh:
-                raw = json.load(fh)
+                raw = json.load(fh, object_pairs_hook=_object_no_duplicate_keys)
         except json.JSONDecodeError as exc:
             # Named refusal, not a raw traceback (v1.1 M1).
             # The file is left in place; the caller decides
@@ -2077,6 +2299,11 @@ class Store:
                 "Restore from a backup (smssender_data.json.bak or "
                 "backups/) or start fresh -- the corrupt file was "
                 "not changed.") from None
+        except ValueError as exc:
+            # The duplicate-key hook above raises ValueError
+            # with its own named reason (v1.4 I5); pass it
+            # through as the load error, not a raw traceback.
+            raise ValueError(str(exc)) from None
         except UnicodeDecodeError as exc:
             raise ValueError(
                 f"Data file is not valid UTF-8 text ({exc}). Restore "
@@ -2358,6 +2585,17 @@ class App(_TkBase):
                 # theme combobox still showed the old theme
                 # (v1.3 L11). Apply it and sync the variable.
                 self._theme_var.set(self._theme)
+                # The Settings entries were never synced (v1.4
+                # M1): they still showed the pre-restore
+                # defaults, and clicking "Save settings" then
+                # silently overwrote the just-restored settings
+                # with those defaults -- the restore undone for
+                # every setting. Sync every entry and the
+                # dry-run checkbox from the restored settings.
+                for key, var in self._setting_vars.items():
+                    var.set(str(self.settings.get(key, "")))
+                self._dry_run_var.set(
+                    bool(self.settings.get("dry_run_default", True)))
                 self._apply_theme()
                 self.refresh_all()
                 self._set_status(f"Data restored: {note}")
@@ -2723,7 +2961,12 @@ class App(_TkBase):
         self.bind("<Configure>", self._resize_checklist, add="+")
         self.dash_total_label = ttk.Label(self.tab_dash, text="Messages sent: 0")
         self.dash_total_label.pack(anchor="w")
-        self.dash_caps_label = ttk.Label(self.tab_dash, text="Caps: none set")
+        # The caps line has the same fixed-width problem the
+        # checklist had (v1.3 L13): with a long account name
+        # it ran off the right edge at 900x600 (v1.4 L1).
+        # Track the window width like the checklist does.
+        self.dash_caps_label = ttk.Label(self.tab_dash, text="Caps: none set",
+                                         wraplength=900, justify="left")
         self.dash_caps_label.pack(anchor="w")
         self.dash_stats_text = tk.Text(self.tab_dash, height=8, wrap="word")
         self.dash_stats_text.pack(fill="both", expand=True, pady=4)
@@ -2734,14 +2977,16 @@ class App(_TkBase):
         ])
 
     def _resize_checklist(self, event):
-        """Keep the Dashboard checklist inside the window.
+        """Keep the Dashboard checklist and caps line inside
+        the window.
 
-        The label wraps at `wraplength`; tracking the window
-        width (minus the notebook/tab padding) keeps the tail
-        readable at the 860px minimum instead of running off
-        the edge (v1.3 L13)."""
+        Both labels wrap at `wraplength`; tracking the window
+        width (minus the notebook/tab padding) keeps their
+        tails readable at the 860px minimum instead of running
+        off the edge (checklist v1.3 L13, caps line v1.4 L1)."""
         width = max(200, event.width - 40)
         self.dash_checklist_label.configure(wraplength=width)
+        self.dash_caps_label.configure(wraplength=width)
 
     # -- Accounts ---------------------------------------------------
     def _build_accounts(self):
@@ -3403,12 +3648,14 @@ class App(_TkBase):
         if estimate["cap_limited"]:
             confirm_text += ("\nCaps will stop the campaign before the "
                              "list runs out.")
-        if campaign.get("status") == "done":
+        if campaign.get("status") in ("done", "stopped"):
             # Re-running a finished campaign re-sends to
-            # everyone (v1.1 L4): warn, do not hide it.
+            # everyone (v1.1 L4): warn, do not hide it. A
+            # "stopped" campaign sent some of its list too
+            # (v1.4 L5), so the same warning applies there.
             confirm_text += ("\nWarning: this campaign has already been "
-                             "sent (status 'done'). Sending again re-sends "
-                             "to the whole list.")
+                             f"sent (status '{campaign['status']}'). "
+                             "Sending again re-sends to the whole list.")
         if self.settings.get("dry_run_default", True):
             # dry_run_default was a dead setting in v1.0 (v1.1
             # M4): when it is on, the dry run IS the confirm --
@@ -3498,7 +3745,16 @@ class App(_TkBase):
                 pass
             return
         self.refresh_all()
-        self.campaign_status_label.configure(text="Done.")
+        # The finish label used to say "Done." for every
+        # outcome (v1.4 L5): a campaign that stopped at a cap
+        # or failed is not done. Say what actually happened.
+        _finished_text = {
+            "stopped": "Stopped at cap.",
+            "failed": "Failed.",
+            "cancelled": "Cancelled.",
+        }.get(self._runner.campaign.get("status", "")
+              if self._runner is not None else "", "Done.")
+        self.campaign_status_label.configure(text=_finished_text)
         self._set_status("Campaign finished.")
 
     def _finish_campaign_on_close(self):
@@ -3698,7 +3954,7 @@ class App(_TkBase):
             ("global_daily_cap", "Global daily cap in segments (0 = no cap)"),
             ("per_minute_limit", "Per-minute rate limit"),
             ("http_timeout", "HTTP timeout (seconds)"),
-            ("sender_id", "Default sender ID (max 11 chars)"),
+            ("sender_id", "Default sender ID (1-11 letters/digits, or an E.164 number)"),
         ]
         for key, label in specs:
             ttk.Label(inner, text=label).pack(anchor="w", padx=6, pady=2)
@@ -3836,9 +4092,12 @@ class App(_TkBase):
         lines = []
         for day in sorted(report["by_day"]):
             row = report["by_day"][day]
-            lines.append(f"{day}: accepted {row['accepted']}, failed {row['failed']}, "
-                         f"uncertain {row['uncertain']}, skipped {row['skipped']}, "
-                         f"segments {row['segments']}")
+            # Build the day line with report_row_line, the
+            # same function Reports uses (v1.4 L2): the
+            # hand-built version omitted queued and "other"
+            # rows, so the Dashboard disagreed with Reports
+            # for the same day.
+            lines.append(f"{day}: {report_row_line(row)}")
         self.dash_stats_text.configure(state="normal")
         self.dash_stats_text.delete("1.0", "end")
         self.dash_stats_text.insert("1.0", "\n".join(lines) if lines else "No sends yet.")
@@ -3975,40 +4234,57 @@ class App(_TkBase):
                                  getattr(tree, "_sort_reverse", False))
 
     # -- close ------------------------------------------------------
+    def _save_failure_warning(self, exc):
+        """Warn that the close-time save failed (v1.4 L7) and
+        keep the window open: the results and log rows that
+        are only in memory are gone if the app is destroyed
+        with no message. Returns True when shown."""
+        messagebox.showwarning(
+            "Could not save data",
+            f"Your data could not be saved ({exc}). The app is "
+            "staying open -- fix the problem (for example, free "
+            "disk space) and close again. Nothing was sent.")
+        return True
+
     def _on_close(self):
+        if self._runner is not None and self._runner._thread is not None \
+                and self._runner._thread.is_alive():
+            self._runner.cancel()
+            self._runner._thread.join(timeout=5)
+            if self._runner._thread.is_alive():
+                # A slow in-flight send has not returned yet
+                # (the HTTP timeout can be up to 120s). Saving
+                # now would lose its record: the accepted send
+                # would exist nowhere on disk (v1.3 L12).
+                # Hide the window and finish closing when the
+                # runner calls back with the result saved; the
+                # failsafe below bounds the wait at 150s.
+                self._close_pending = True
+                self.withdraw()
+                try:
+                    # Poll from the main thread: the runner's
+                    # on_done callback schedules the finish
+                    # with after(), which a worker thread
+                    # cannot reliably do when there is no
+                    # main loop running (and the smoke
+                    # harness has none). Polling every 500ms
+                    # closes the app as soon as the thread
+                    # is done, in every case.
+                    self.after(500, self._check_close_done)
+                    self.after(150000, self._force_close)
+                except Exception:
+                    pass
+                return
         try:
-            if self._runner is not None and self._runner._thread is not None \
-                    and self._runner._thread.is_alive():
-                self._runner.cancel()
-                self._runner._thread.join(timeout=5)
-                if self._runner._thread.is_alive():
-                    # A slow in-flight send has not returned yet
-                    # (the HTTP timeout can be up to 120s). Saving
-                    # now would lose its record: the accepted send
-                    # would exist nowhere on disk (v1.3 L12).
-                    # Hide the window and finish closing when the
-                    # runner calls back with the result saved; the
-                    # failsafe below bounds the wait at 150s.
-                    self._close_pending = True
-                    self.withdraw()
-                    try:
-                        # Poll from the main thread: the runner's
-                        # on_done callback schedules the finish
-                        # with after(), which a worker thread
-                        # cannot reliably do when there is no
-                        # main loop running (and the smoke
-                        # harness has none). Polling every 500ms
-                        # closes the app as soon as the thread
-                        # is done, in every case.
-                        self.after(500, self._check_close_done)
-                        self.after(150000, self._force_close)
-                    except Exception:
-                        pass
-                    return
             self._finish_campaign_on_close()
             self.store.save()
-        except Exception:
-            pass
+        except Exception as exc:
+            # A save failure used to be swallowed by a bare
+            # `except: pass` and the app destroyed anyway, so
+            # the in-memory results and log rows vanished with
+            # no message (v1.4 L7). Warn and stay open instead.
+            self._save_failure_warning(exc)
+            return
         try:
             self.destroy()
         except Exception:
@@ -4031,8 +4307,18 @@ class App(_TkBase):
         try:
             self._finish_campaign_on_close()
             self.store.save()
-        except Exception:
-            pass
+        except Exception as exc:
+            # Same warning as _on_close (v1.4 L7): the window
+            # was hidden while the send finished, so bring it
+            # back and stay open instead of exiting silently
+            # with the results unsaved.
+            self._close_pending = False
+            try:
+                self.deiconify()
+            except Exception:
+                pass
+            self._save_failure_warning(exc)
+            return
         try:
             self.destroy()
         except Exception:
@@ -4048,8 +4334,14 @@ class App(_TkBase):
         try:
             self._finish_campaign_on_close()
             self.store.save()
-        except Exception:
-            pass
+        except Exception as exc:
+            self._close_pending = False
+            try:
+                self.deiconify()
+            except Exception:
+                pass
+            self._save_failure_warning(exc)
+            return
         try:
             self.destroy()
         except Exception:

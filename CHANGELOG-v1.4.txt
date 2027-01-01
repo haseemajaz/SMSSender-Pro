@@ -1,0 +1,198 @@
+SMSSender Pro v1.4.0 — 31 December 2026
+============================================
+
+The fourth improvement release, by Tetra Technology. The v1.4
+audit (31 December 2026) probed fresh ground the v1.3 study
+never covered -- no High, two Mediums, eight Lows and ten
+Infos -- and every finding is fixed here, each reproduced
+with a failing test first. No finding was dropped.
+
+What v1.4.0 fixes
+- M1, restoring a backup left the Settings entries stale:
+  the restore path synced the theme picker (v1.3 L11) but
+  never touched _setting_vars or _dry_run_var, which still
+  showed the pre-restore defaults -- and clicking "Save
+  settings" then silently overwrote the just-restored
+  settings with those defaults. The restore path now syncs
+  every Settings entry and the dry-run checkbox from the
+  restored settings, and saving after a restore keeps the
+  restored values.
+- M2, the global sender ID accepted anything up to 11
+  characters: coerce_setting took any 1-11 character
+  string, so "!!!", "hello world" and emoji were valid --
+  while validate_account refuses exactly those values for
+  a per-account sender ID. And the global value wins for
+  every send (build_payload uses sender_id first), so one
+  bad global value got every send refused by the provider.
+  The sender_id branch now applies the same rule as the
+  account check: 1-11 letters/digits, or a valid E.164
+  number. The Settings label says the rule now, not only
+  "max 11 chars".
+- L1, the Dashboard "Caps:" line clipped at 900x600: it
+  was a plain label with no wraplength, so with a long
+  account name the line ran off the right edge -- the
+  same family as v1.3 L13, which fixed only the
+  checklist. The caps label now tracks the window width
+  like the checklist does (bound to the window, not the
+  tab). The fix screenshots show the full caps line at
+  900x600 and 860x540, in both themes.
+- L2, the Dashboard per-day summary omitted queued and
+  "other" rows: refresh_all built the day line by hand
+  with only accepted / failed / uncertain / skipped /
+  segments, while Reports uses report_row_line, which
+  includes queued and "other". The same log, same day,
+  gave two different breakdowns. The Dashboard day line
+  is now built with report_row_line, so the two agree.
+- L3, CSV phone headers "Phone Number", "Mobile Number",
+  "Contact Number" and "PhoneNumber" were not recognised:
+  parse_contacts_csv matched headers exactly against
+  ("phone", "mobile", "number", "msisdn", "telephone",
+  "phone_number"), so the four most common real-world
+  variants fell back to the no-header heuristic -- the
+  numbers were found, but first_name was never mapped
+  (the name landed in an extra field) and the header row
+  itself counted as an invalid row. Headers are now
+  matched after stripping spaces and underscores, the
+  header row is skipped once a header is detected, and a
+  "Name" column maps to first_name (see I9).
+- L4, a string "enabled": "false" in a hand-edited data
+  file was treated as enabled: validate_data_payload
+  never checked the type of enabled, and Rotator.usable
+  tests truthiness -- any non-empty string is truthy.
+  The loader now refuses a non-boolean enabled /
+  smpp_tls and a non-whole-number smpp_port with a named
+  reason (smpp_port: true used to become port 1).
+- L5, a campaign that sent nothing, or stopped at a cap,
+  was recorded as "done": an empty template ended "done"
+  with one skipped result per recipient, contradicting
+  the v1.3 L7 rationale that an empty list fails
+  honestly; a cap stop ended "done" with the remaining
+  recipients skipped, and re-running it showed the
+  "already sent" warning. An empty template is now
+  recorded "failed" (with an error), a cap stop is
+  recorded "stopped", and the re-run warning covers
+  "stopped" too (a stopped campaign did send some of its
+  list). A generic "no usable account" stop is not a cap
+  stop and is recorded as before. The finish label says
+  "Stopped at cap." / "Failed." instead of "Done." for
+  those outcomes.
+- L6, _error_detail dropped a list-valued "message": it
+  flattened a list-valued error (v1.3 I5) but not a
+  list-valued message, so a 4xx whose error body carries
+  its message as a list rendered as the bare "Gateway
+  refused the message (HTTP 400)" with no provider
+  detail. A list-valued message is now flattened the
+  same way (shared helper _flatten_error_list).
+- L7, closing the app swallowed a save failure silently:
+  _on_close wrapped the finish and save in a bare
+  `except Exception: pass` and destroyed the window, so
+  a disk-full save lost the in-memory campaign results
+  and log rows with no message. A close-time save
+  failure now shows a "Could not save data" warning and
+  keeps the window open (the deferred-close paths bring
+  the hidden window back too).
+- L8, duplicate list / template names accepted at load:
+  the GUI enforces uniqueness, but campaign creation
+  looks lists and templates up BY NAME (first match
+  wins), so a hand-edited file with two lists named
+  "Friends" silently bound the wrong one. The loader
+  now refuses duplicate list and template names
+  (case-insensitive, as the GUI does).
+- I1, counts entries with an int date/month silently
+  counted as 0: count_for compares against a string
+  period, so an int date never matched and the segments
+  vanished. The validator now refuses a non-text date /
+  month in a counts entry.
+- I2, send_via_http with no endpoint raised a raw
+  ValueError: build_payload was called outside the try,
+  so a missing endpoint raised instead of returning an
+  honest result dict. The call is now caught and returns
+  {"status": "failed", "reason": "Account has no
+  endpoint URL."}. The runner caught it, so the GUI path
+  was safe; a direct caller saw a raw raise.
+- I3, handle_stop_message still has no caller (carried
+  from v1.2 I4): there is no inbound-SMS path. Its
+  docstring says so honestly.
+- I4, re-running a finished campaign re-sends to
+  already-accepted recipients: by design -- the GUI
+  warns "Sending again re-sends to the whole list" --
+  but there is no "retry failed only" path; a re-run
+  after a partial failure duplicates the successes.
+  Unchanged.
+- I5, JSON duplicate keys silently last-wins: the loader
+  could not see the duplicate without object_pairs_hook.
+  Store.load now refuses a file with a duplicate key,
+  naming the key.
+- I6, WINDOWS-ACCEPTANCE.md was still headed v1.0.0:
+  its header and check 15 named v1.0.0 / "in v1.0" in a
+  file that is itself unrun. The references now say
+  v1.4.0. The checks are still unchecked -- they need a
+  real Windows PC.
+- I7, _read_capped still read a no-arg read() response
+  in full: the TypeError fallback read the whole body
+  into memory before the 1 MB cap refused it as
+  too_large. The fallback now refuses without reading
+  when the size is knowable up front (a Content-Length
+  header, or a .length attribute, over the cap); when
+  the size is not knowable the body must be read in
+  full, but it is still refused as too_large when over
+  the cap.
+- I8, the CSV duplicate-header check only ran when a
+  phone header was found: with no phone column (e.g.
+  header first_name,first_name) the check was skipped
+  and the rows just failed as invalid numbers. A first
+  row holding a known field name, with no cell that
+  looks like a phone number, is now treated as a header
+  -- so the duplicate check runs and the header row is
+  skipped.
+- I9, a CSV "Name" column was stored as the extra field
+  `name`, not first_name: parse_contacts_csv mapped only
+  first_name / last_name columns, so {first_name}
+  rendered [missing] for contacts imported from a "Name"
+  column. A "Name" column now maps to first_name (an
+  explicit first_name column wins when both exist).
+- I10, CI, pins and Python are current; no change
+  needed. Python 3.15.3 (2026-12-08) is still the latest
+  stable (3.16.0a3 is alpha); actions/checkout v7.0.1
+  and actions/setup-python v7.1.0 are still the latest
+  releases. The 11-leg matrix needs no change.
+
+Not changed in v1.4.0
+- Live Windows run, live gateway send, and a real Windows
+  screenshot are still unrun (they need a real PC -- see
+  WINDOWS-ACCEPTANCE.md). The shipped screenshot.png is a
+  headless (xvfb) capture, not a real Windows screenshot;
+  it was NOT refreshed for v1.4.0 -- no dashboard visual
+  changed with the default (empty) data, since the caps
+  line only wraps when an account name is long.
+- SMPP transport is still config-only, never claimed to
+  work. No SMS is ever sent by the tests (fakes/mocks only).
+- Rotation snapshot semantics are unchanged: an account
+  deleted mid-campaign still sends with the runner's
+  snapshot, by design.
+- Duplicate campaign names are still allowed: campaigns
+  bind by id, so a duplicate name is harmless.
+
+Test results (working tree, 31 December 2026)
+- 308 unit tests (was 287), stdlib unittest, no network,
+  no GUI in the suite; 21 new tests in new v1.4 classes
+  (settings, store, gateway, runner, contacts) plus two
+  updated existing tests (APP_VERSION 1.4.0, in both the
+  version assertion and the --version output). The
+  duplicate-header test needed no update: the note now
+  shows the header's own spelling, so it passes as
+  written. Count verified real -- 308
+  "def test" methods.
+- ruff 0.17.7, all checks passed (same subsets as CI).
+- GUI smoke under xvfb at 900x600, both themes: OK, with
+  new assertions for the restore syncing the Settings
+  entries and dry-run checkbox (M1, including save after
+  restore keeping the restored values), the caps line
+  wraplength tracking the window (L1), the Dashboard day
+  line including queued and "other" (L2), and the close
+  warning when the save fails (L7). Screenshots read back:
+  Light and Dark Dashboard at 900x600 and 860x540 show
+  the full caps line wrapped and the day line with
+  "queued 1, other 1".
+- tools/package_release.py --check: OK.
+- Secret scan: clean.

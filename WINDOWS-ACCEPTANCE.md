@@ -1,7 +1,7 @@
-# Windows Acceptance Checklist — SMSSender Pro v1.0.0
+# Windows Acceptance Checklist — SMSSender Pro v1.4.0
 
 Run this once on a real Windows PC before trusting campaign sends.
-It is not yet run for v1.0.0 — that is stated in the README.
+It is not yet run for v1.4.0 — that is stated in the README.
 
 ## Setup
 
@@ -50,7 +50,7 @@ It is not yet run for v1.0.0 — that is stated in the README.
 15. **SMPP refusal.** Add an SMPP account (any host) and try to
     send a campaign with only that account enabled. Expect a
     clear refusal that SMPP transport is not implemented in
-    v1.0 — and no message sent.
+    v1.4.0 — and no message sent.
 16. **Clamped settings.** In Settings, type 9999 for HTTP timeout
     and save: the entry must then read 120, and the dialog must
     say the value was clamped.
